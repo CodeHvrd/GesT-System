@@ -139,4 +139,36 @@ describe("Balance Mensual parser, categorization & Contable provider grouping", 
     expect(papelera?.estado).toBe("faltante_en_fudo");
     expect(coca?.estado).toBe("faltante_en_contable");
   });
+
+  it("merges provider aliases like 'Los Gringos' (Sheets) with 'Los gringos Carniceria' (Fudo) and matches duplicate amounts by closest date", () => {
+    const csv = `Fecha,Descripción,Cuenta,Tipo,Descripción,Entrada (D),Salida (H),Saldo,Observaciones
+02/11/2026,Los Gringos,Proveedores Varios,Egresos Mercaderia,Carne,"$260.662,00",0,"$260.662,00",
+07/11/2026,Los Gringos,Proveedores Varios,Egresos Mercaderia,Carne,"$198.625,00",0,"$459.287,00",
+09/11/2026,Los Gringos,Proveedores Varios,Egresos Mercaderia,Carne,"$131.887,00",0,"$591.174,00",
+20/11/2026,Los Gringos,Proveedores Varios,Egresos Mercaderia,Carne,"$131.887,00",0,"$723.061,00",`;
+    const rows = parseContableRows(parseCsv(csv), "NOVIEMBRE 26");
+    const check = crossCheckContableWithFudo(rows, [
+      { id: "f1", fecha: "2026-11-02", proveedor: "Los gringos Carniceria", monto: 260662 },
+      { id: "f2", fecha: "2026-11-10", proveedor: "Los gringos Carniceria", monto: 198625 },
+      { id: "f3", fecha: "2026-11-09", proveedor: "Los gringos Carniceria", monto: 131887 },
+      { id: "f4", fecha: "2026-11-21", proveedor: "Los gringos Carniceria", monto: 131887 },
+    ]);
+
+    // Debe consolidar ambos nombres en UN SOLO proveedor conciliado (0 disidencias)
+    expect(check.proveedores_resumen.length).toBe(1);
+    const merged = check.proveedores_resumen[0];
+    expect(merged.proveedor).toBe("Los Gringos");
+    expect(merged.fudo_nombres).toContain("Los gringos Carniceria");
+    expect(merged.contable_count).toBe(4);
+    expect(merged.fudo_count).toBe(4);
+    expect(merged.diferencia).toBe(0);
+    expect(merged.estado).toBe("ok");
+    expect(check.discrepancias_pendientes.length).toBe(0);
+
+    // Verificar que los dos montos repetidos ($131.887) matchearon por fecha más cercana
+    const item09 = check.items.find((i) => i.fecha === "2026-11-09");
+    const item20 = check.items.find((i) => i.fecha === "2026-11-20");
+    expect(item09?.fudo_expense_id).toBe("f3");
+    expect(item20?.fudo_expense_id).toBe("f4");
+  });
 });

@@ -976,21 +976,34 @@ export async function fetchFudoExpensesAndCashMovements(
   expenses: FudoSyncedExpense[];
   cash_principal: FudoSyncedExpense[];
   cash_grande: FudoSyncedExpense[];
+  error?: string;
 }> {
   const expenses: FudoSyncedExpense[] = [];
   const cashPrincipal: FudoSyncedExpense[] = [];
   const cashGrande: FudoSyncedExpense[] = [];
+  let expensesError: string | undefined;
 
   try {
     let page = 1;
     while (page <= 30) {
-      const resp = await client.get("/expenses", {
-        "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
-        include: "provider,expenseCategory,cashRegister",
-        "page[size]": 500,
-        "page[number]": page,
-        sort: "id",
-      });
+      let resp: JsonApiResponse;
+      try {
+        resp = await client.get("/expenses", {
+          "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
+          include: "provider,expenseCategory,cashRegister,paymentMethod",
+          "page[size]": 500,
+          "page[number]": page,
+          sort: "id",
+        });
+      } catch {
+        resp = await client.get("/expenses", {
+          "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
+          include: "provider,expenseCategory",
+          "page[size]": 500,
+          "page[number]": page,
+          sort: "id",
+        });
+      }
       const rows = resp.data || [];
       const inc = indexIncluded(resp.included);
 
@@ -1023,6 +1036,13 @@ export async function fetchFudoExpensesAndCashMovements(
           : null;
         const cajaNombre = normKey(crObj?.attributes?.name || "");
 
+        const pmRef = exp.relationships?.paymentMethod?.data;
+        const pmid = pmRef && !Array.isArray(pmRef) ? String(pmRef.id) : "";
+        const pmObj = pmid
+          ? inc.get(`PaymentMethod|${pmid}`) || inc.get(pmid)
+          : null;
+        const pmName = norm(pmObj?.attributes?.name || "");
+
         const descripcion = norm(
           attrs.description || attrs.receiptNumber || ""
         );
@@ -1030,24 +1050,35 @@ export async function fetchFudoExpensesAndCashMovements(
           attrs.receiptNumber || attrs.invoiceNumber || ""
         );
         const fechaVenc = attrs.dueDate ? String(attrs.dueDate).slice(0, 10) : "";
-        const medioPago = norm(
-          attrs.paymentMethod || attrs.paymentType || (attrs.paymentStatus === "pending" ? "Cta. Corriente" : "Efectivo")
-        );
+        const rawStatus = String(attrs.status || attrs.paymentStatus || "").toLowerCase();
+        const medioPago =
+          pmName ||
+          norm(
+            attrs.paymentMethod ||
+              attrs.paymentType ||
+              (rawStatus === "unpaid" || rawStatus === "pending"
+                ? "Cta. Corriente"
+                : "Efectivo")
+          );
         const textKey = `${normKey(categoria)} ${normKey(descripcion)} ${cajaNombre}`;
 
+        // Si el gasto tiene Proveedor asignado (ej. "Los gringos Carniceria" en "Compras y proveedores"),
+        // SIEMPRE entra como compra de proveedor/insumo aunque se haya pagado desde Caja Grande o Principal.
         let origenFudo: "insumo_receta" | "caja_principal" | "caja_grande" =
           "insumo_receta";
-        if (
-          cajaNombre.includes("grande") ||
-          textKey.includes("caja grande")
-        ) {
-          origenFudo = "caja_grande";
-        } else if (
-          (cajaNombre.includes("principal") && !proveedor) ||
-          textKey.includes("movimientos de caja") ||
-          textKey.includes("retiro caja principal")
-        ) {
-          origenFudo = "caja_principal";
+        if (!proveedor) {
+          if (
+            cajaNombre.includes("grande") ||
+            textKey.includes("caja grande")
+          ) {
+            origenFudo = "caja_grande";
+          } else if (
+            cajaNombre.includes("principal") ||
+            textKey.includes("movimientos de caja") ||
+            textKey.includes("retiro caja principal")
+          ) {
+            origenFudo = "caja_principal";
+          }
         }
 
         const item: FudoSyncedExpense = {
@@ -1060,11 +1091,12 @@ export async function fetchFudoExpensesAndCashMovements(
           numero_factura: numeroFactura,
           descripcion,
           monto,
-          status: attrs.status
-            ? String(attrs.status)
-            : attrs.paymentStatus
-            ? String(attrs.paymentStatus)
-            : "cargado",
+          status:
+            rawStatus === "paid" || rawStatus === "pagado"
+              ? "paid"
+              : rawStatus === "unpaid" || rawStatus === "pending"
+              ? "unpaid"
+              : rawStatus || "cargado",
           medio_pago: medioPago,
           origen_fudo: origenFudo,
           payload: exp as unknown as Record<string, unknown>,
@@ -1082,8 +1114,8 @@ export async function fetchFudoExpensesAndCashMovements(
       if (rows.length < 500) break;
       page += 1;
     }
-  } catch {
-    // Si la cuenta no tiene /expenses habilitado o falla red
+  } catch (err) {
+    expensesError = (err as Error).message;
   }
 
   // Intentar también el endpoint de movimientos de caja (/cash-movements) si está disponible en la cuenta Fudo
@@ -1149,6 +1181,7 @@ export async function fetchFudoExpensesAndCashMovements(
     expenses,
     cash_principal: cashPrincipal,
     cash_grande: cashGrande,
+    error: expensesError,
   };
 }
 

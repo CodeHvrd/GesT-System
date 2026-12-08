@@ -91,10 +91,18 @@ export async function POST(request: Request) {
     );
 
     // Garantizar que la sincronización de Fudo cubra siempre hasta hoy (hora ARG)
-    // y al menos los últimos 15 días o el inicio del período seleccionado.
+    // y para gastos cubra al menos desde el 1° del mes anterior para que la conciliación
+    // Contable vs Fudo (ej. NOVIEMBRE 26) siempre tenga el mes completo en Neon.
     const minRecentFrom = addDays(today, -15);
     const dFrom = rawFrom < minRecentFrom ? rawFrom : minRecentFrom;
     const dTo = rawTo > today ? rawTo : today;
+    const prevMonthStart = (() => {
+      const [y, m] = today.split("-").map(Number);
+      const pm = m === 1 ? 12 : m - 1;
+      const py = m === 1 ? y - 1 : y;
+      return `${py}-${String(pm).padStart(2, "0")}-01`;
+    })();
+    const expFrom = dFrom < prevMonthStart ? dFrom : prevMonthStart;
     const mesKey = String(body.mes || dTo.slice(0, 7) || today.slice(0, 7));
 
     if (mode === "all" || mode === "fudo") {
@@ -122,28 +130,20 @@ export async function POST(request: Request) {
         }
 
         let expData:
-          | {
-              expenses: Awaited<
-                ReturnType<typeof fetchFudoExpensesAndCashMovements>
-              >["expenses"];
-              cash_principal: Awaited<
-                ReturnType<typeof fetchFudoExpensesAndCashMovements>
-              >["cash_principal"];
-              cash_grande: Awaited<
-                ReturnType<typeof fetchFudoExpensesAndCashMovements>
-              >["cash_grande"];
-            }
+          | Awaited<ReturnType<typeof fetchFudoExpensesAndCashMovements>>
           | undefined;
         let expensesInfo: Record<string, unknown> = {};
         try {
           expData = await fetchFudoExpensesAndCashMovements(
             client,
-            dFrom,
+            expFrom,
             dTo
           );
           const saved = saveFudoExpensesAndCashToLocalDb(expData);
           expensesInfo = {
             ...saved,
+            expenses_range: `${expFrom}..${dTo}`,
+            ...(expData.error ? { expenses_warning: expData.error } : {}),
           };
         } catch (expErr) {
           expensesInfo = { warning: (expErr as Error).message };

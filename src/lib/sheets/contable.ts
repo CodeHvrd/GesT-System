@@ -7,7 +7,7 @@
  * [5] Entrada (D) | [6] Salida (H) | [7] Saldo | [8] Observaciones
  */
 
-import { MESES, parseDate, todayAr } from "../dates";
+import { diffDays, MESES, parseDate, todayAr } from "../dates";
 import { norm, normKey, normProvider, parseNumber, round } from "../format";
 import { loadConfig } from "../config";
 import { parseCsv, sha1Hash } from "./sync";
@@ -414,9 +414,75 @@ export function parseContableRows(
  * - Si NO está en Fudo: se marca `faltante_en_fudo` (o `discrepancia_monto`), se notifica
  *   para revisión y se posiciona como `gasto_externo`.
  */
+const GENERIC_PROVIDER_TOKENS = new Set([
+  "de",
+  "del",
+  "la",
+  "las",
+  "el",
+  "los",
+  "y",
+  "e",
+  "en",
+  "sa",
+  "srl",
+  "sas",
+  "sh",
+  "hnos",
+  "carniceria",
+  "distribuidora",
+  "mayorista",
+  "comercial",
+  "mercado",
+  "supermercado",
+  "panaderia",
+  "verduleria",
+  "papelera",
+  "polleria",
+  "pescaderia",
+  "fiambreria",
+  "frigorifico",
+  "bebidas",
+  "insumos",
+  "alimentos",
+  "productos",
+  "puerto",
+  "mar",
+  "plata",
+  "sur",
+  "norte",
+]);
+
+function significantProviderTokens(key: string): string[] {
+  return key
+    .split(/\s+/)
+    .filter((t) => t.length >= 3 && !GENERIC_PROVIDER_TOKENS.has(t));
+}
+
+export function providersMatch(rawA: string, rawB: string): boolean {
+  const a = normProvider(rawA);
+  const b = normProvider(rawB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))) {
+    return true;
+  }
+  const tokA = significantProviderTokens(a);
+  const tokB = significantProviderTokens(b);
+  if (tokA.length > 0 && tokB.length > 0) {
+    const setB = new Set(tokB);
+    const shared = tokA.filter((t) => setB.has(t));
+    if (shared.length > 0 && (shared.length === tokA.length || shared.length === tokB.length)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface ProveedorCruceResumen {
   proveedor: string;
   proveedor_key: string;
+  fudo_nombres: string[];
   contable_total: number;
   contable_count: number;
   fudo_total: number;
@@ -432,36 +498,48 @@ export function buildProveedoresResumen(
   contableItems: ContableLedgerItem[],
   fudoExpenses: FudoExpenseRecord[]
 ): ProveedorCruceResumen[] {
-  const map = new Map<string, ProveedorCruceResumen>();
+  const buckets: ProveedorCruceResumen[] = [];
+  const fudoIdToBucket = new Map<string, ProveedorCruceResumen>();
 
-  const ensureEntry = (rawName: string, rawKey?: string) => {
-    const key = rawKey || normProvider(rawName) || "sin proveedor";
-    let entry = map.get(key);
-    if (!entry) {
-      entry = {
-        proveedor: rawName || "Sin especificar",
-        proveedor_key: key,
-        contable_total: 0,
-        contable_count: 0,
-        fudo_total: 0,
-        fudo_count: 0,
-        diferencia: 0,
-        disidencias_count: 0,
-        estado: "ok",
-        items_contable: [],
-        items_fudo: [],
-      };
-      map.set(key, entry);
+  const findOrCreateBucket = (
+    rawName: string,
+    rawKey?: string,
+    linkedFudoId?: string
+  ): ProveedorCruceResumen => {
+    if (linkedFudoId && fudoIdToBucket.has(linkedFudoId)) {
+      return fudoIdToBucket.get(linkedFudoId)!;
     }
-    return entry;
+    const key = rawKey || normProvider(rawName) || "sin proveedor";
+    const existing = buckets.find((b) => providersMatch(b.proveedor_key, key));
+    if (existing) return existing;
+
+    const created: ProveedorCruceResumen = {
+      proveedor: rawName || "Sin especificar",
+      proveedor_key: key,
+      fudo_nombres: [],
+      contable_total: 0,
+      contable_count: 0,
+      fudo_total: 0,
+      fudo_count: 0,
+      diferencia: 0,
+      disidencias_count: 0,
+      estado: "ok",
+      items_contable: [],
+      items_fudo: [],
+    };
+    buckets.push(created);
+    return created;
   };
 
   for (const it of contableItems) {
     if (it.origen_clasificado !== "proveedores_varios") continue;
-    const entry = ensureEntry(it.proveedor, it.proveedor_key);
+    const entry = findOrCreateBucket(it.proveedor, it.proveedor_key);
     entry.contable_total = round(entry.contable_total + it.monto_efectivo, 2);
     entry.contable_count += 1;
     entry.items_contable.push(it);
+    if (it.fudo_expense_id) {
+      fudoIdToBucket.set(it.fudo_expense_id, entry);
+    }
     if (
       !it.resuelto &&
       (it.estado_conciliacion === "faltante_en_fudo" ||
@@ -479,16 +557,23 @@ export function buildProveedoresResumen(
     if (f.origen_fudo === "caja_principal" || f.origen_fudo === "caja_grande") {
       continue;
     }
-    const entry = ensureEntry(f.proveedor, f.proveedor_key);
+    const entry = findOrCreateBucket(f.proveedor, f.proveedor_key, f.id);
     entry.fudo_total = round(entry.fudo_total + f.monto, 2);
     entry.fudo_count += 1;
     entry.items_fudo.push(f);
+    if (
+      f.proveedor &&
+      normKey(f.proveedor) !== normKey(entry.proveedor) &&
+      !entry.fudo_nombres.includes(f.proveedor)
+    ) {
+      entry.fudo_nombres.push(f.proveedor);
+    }
     if (!matchedFudoIds.has(f.id)) {
       entry.disidencias_count += 1;
     }
   }
 
-  return Array.from(map.values())
+  return buckets
     .map((p) => {
       const diff = round(p.contable_total - p.fudo_total, 2);
       const tol = Math.max(200, Math.max(p.contable_total, p.fudo_total) * 0.015);
@@ -538,15 +623,20 @@ export function crossCheckContableWithFudo(
       return copy;
     }
 
-    // Buscar coincidencia en Fudo por proveedor_key
-    const candidates = fudoExpenses.filter(
-      (f) =>
-        !usedFudoIds.has(f.id) &&
-        f.proveedor_key &&
-        (f.proveedor_key === copy.proveedor_key ||
-          f.proveedor_key.includes(copy.proveedor_key) ||
-          copy.proveedor_key.includes(f.proveedor_key))
-    );
+    // Buscar coincidencia en Fudo por proveedor (incluye alias ej. "Los Gringos" <-> "Los gringos Carniceria")
+    // Ordenados por cercanía de fecha para que montos repetidos (ej. $131.887 dos veces en el mes) matcheen su fecha exacta
+    const candidates = fudoExpenses
+      .filter(
+        (f) =>
+          !usedFudoIds.has(f.id) &&
+          f.proveedor_key &&
+          providersMatch(f.proveedor_key, copy.proveedor_key)
+      )
+      .sort((a, b) => {
+        const da = a.fecha && copy.fecha ? Math.abs(diffDays(a.fecha, copy.fecha)) : 999;
+        const db = b.fecha && copy.fecha ? Math.abs(diffDays(b.fecha, copy.fecha)) : 999;
+        return da - db;
+      });
 
     // 1. Coincidencia exacta o con redondeo de efectivo (<= $200 o <= 1.5%)
     const exactOrClose = candidates.find((f) => {
@@ -566,8 +656,13 @@ export function crossCheckContableWithFudo(
       return copy;
     }
 
-    // 2. Coincidencia del mismo proveedor en la misma fecha pero con distinto monto
-    const sameDateDiffAmount = candidates.find((f) => f.fecha === copy.fecha);
+    // 2. Coincidencia del mismo proveedor en fecha cercana (±2 días) pero con distinto monto
+    const sameDateDiffAmount = candidates.find(
+      (f) =>
+        f.fecha &&
+        copy.fecha &&
+        Math.abs(diffDays(f.fecha, copy.fecha)) <= 2
+    );
     if (sameDateDiffAmount) {
       usedFudoIds.add(sameDateDiffAmount.id);
       copy.estado_conciliacion = "discrepancia_monto";
@@ -900,6 +995,63 @@ export async function syncAndReconcileContableMonth(options: {
   }
 
   const parsedItems = parseContableRows(rows, hojaMes, mesKey);
+
+  // Si estamos sincronizando en vivo (sin datos de prueba inyectados), actualizar primero
+  // los Gastos de Fudo para ESE mes completo (01..fin de mes) para que el cruce tenga 100% de Fudo
+  let fudoSyncWarning: string | undefined;
+  if (
+    options.fudoExpenses === undefined &&
+    options.customFudoExpenses === undefined &&
+    !Array.isArray(options.csvRows) &&
+    options.customCsvText === undefined
+  ) {
+    try {
+      const [{ FudoClient }, fudoSync] = await Promise.all([
+        import("../fudo/client"),
+        import("../fudo/sync"),
+      ]);
+      const creds = await fudoSync.resolveFudoCredentials();
+      if (creds.apiKey && creds.apiSecret) {
+        const [yr, mo] = mesKey.split("-").map(Number);
+        const lastDay = yr && mo ? new Date(Date.UTC(yr, mo, 0)).getUTCDate() : 31;
+        const mFrom = `${mesKey}-01`;
+        const mTo = `${mesKey}-${String(lastDay).padStart(2, "0")}`;
+        const client = new FudoClient({
+          apiKey: creds.apiKey,
+          apiSecret: creds.apiSecret,
+          authUrl: creds.authUrl,
+          apiUrl: creds.apiUrl,
+        });
+        const freshExp = await fudoSync.fetchFudoExpensesAndCashMovements(
+          client,
+          mFrom,
+          mTo
+        );
+        if (freshExp.error) {
+          fudoSyncWarning = freshExp.error;
+        }
+        const totalFresh =
+          freshExp.expenses.length +
+          freshExp.cash_principal.length +
+          freshExp.cash_grande.length;
+        if (totalFresh > 0) {
+          fudoSync.saveFudoExpensesAndCashToLocalDb(freshExp);
+          if (hasPostgresUrl()) {
+            await fudoSync.syncFudoToPostgres({
+              dFrom: mFrom,
+              dTo: mTo,
+              pgSales: [],
+              catalog: {},
+              expData: freshExp,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      fudoSyncWarning = (err as Error).message;
+    }
+  }
+
   const fudoExpenses =
     options.fudoExpenses !== undefined
       ? options.fudoExpenses
@@ -1115,6 +1267,8 @@ export async function syncAndReconcileContableMonth(options: {
     ok: true,
     hoja_mes: hojaMes,
     mes_key: mesKey,
+    fudo_expenses_count: fudoExpenses.length,
+    fudo_sync_warning: fudoSyncWarning,
     ...cross,
   };
 }

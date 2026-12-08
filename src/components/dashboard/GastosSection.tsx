@@ -151,8 +151,16 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
       const json = await res.json();
       if (json.ok) {
         setContableData(json.data);
+        const fudoCnt = json.data.fudo_expenses_count;
+        const fudoTxt =
+          typeof fudoCnt === "number"
+            ? ` · ${fudoCnt} gastos de Fudo cruzados`
+            : "";
+        const warnTxt = json.data.fudo_sync_warning
+          ? ` · Aviso Fudo: ${json.data.fudo_sync_warning}`
+          : "";
         setContableStatus(
-          `Hoja "${json.data.hoja_mes}" procesada: ${json.data.totales.filas_procesadas} filas, ${json.data.discrepancias_pendientes.length} discrepancias de Proveedores Varios detectadas.`
+          `Hoja "${json.data.hoja_mes}" procesada: ${json.data.totales.filas_procesadas} filas${fudoTxt}, ${json.data.discrepancias_pendientes.length} discrepancias de Proveedores Varios detectadas${warnTxt}.`
         );
         onRefresh();
       } else {
@@ -484,7 +492,12 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
                             )}
                           </TableCell>
                           <TableCell className="font-semibold text-xs">
-                            {p.proveedor}
+                            <div>{p.proveedor}</div>
+                            {Array.isArray(p.fudo_nombres) && p.fudo_nombres.length > 0 && (
+                              <div className="text-[10px] font-normal text-muted-foreground">
+                                Fudo: {p.fudo_nombres.join(", ")}
+                              </div>
+                            )}
                           </TableCell>
                           <TableCell className="text-right text-xs">
                             {money(p.contable_total)}{" "}

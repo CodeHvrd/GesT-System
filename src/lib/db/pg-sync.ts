@@ -54,10 +54,23 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
              COALESCE(s.channel, 'salon') AS channel,
              SUM(si.quantity)::float AS cant,
              SUM(si.line_total)::float AS ing,
-             SUM(si.line_cost)::float AS cos
+             SUM(
+               CASE
+                 WHEN COALESCE(si.line_cost, 0) > 0
+                      AND (
+                        COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+                        OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+                      )
+                   THEN si.line_cost
+                 WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+                   THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+                 ELSE COALESCE(si.line_cost, 0)
+               END
+             )::float AS cos
       FROM sales s
       JOIN sale_items si ON si.sale_id = s.id
       LEFT JOIN products p ON p.id = si.product_id
+      LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
       LEFT JOIN product_categories c ON c.id = p.category_id
       WHERE s.state = 'CLOSED' AND si.canceled = false
       GROUP BY 1, 2, 3, 4

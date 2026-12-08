@@ -4,7 +4,7 @@ import { norm, normKey, normProvider, round, safeDiv } from "../format";
 import { executeSql, runTransaction } from "../db/local-db";
 import { hasPostgresUrl, pgQueryOne, withPg } from "../db/pg-db";
 import { loadConfig, saveConfig } from "../config";
-import { FudoClient, type JsonApiResource } from "./client";
+import { FudoClient, type JsonApiResource, type JsonApiResponse } from "./client";
 
 export interface CatalogProduct {
   id: string;
@@ -185,6 +185,7 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
 }> {
   const categories: Record<string, string> = {};
   const products: Record<string, CatalogProduct> = {};
+  const ingredientsCostMap: Record<string, { cost: number; shrinkage: number }> = {};
 
   try {
     const catResp = await client.get("/product-categories", {
@@ -197,21 +198,91 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
     // optional
   }
 
+  // 1. Traer catálogo completo de ingredientes (incluye calculatedCost para sub-recetas y lotsCost)
+  try {
+    let ingPage = 1;
+    while (ingPage <= 10) {
+      let ingResp: JsonApiResponse;
+      try {
+        ingResp = await client.get("/ingredients", {
+          "page[size]": 500,
+          "page[number]": ingPage,
+          "fields[ingredient]": "name,cost,calculatedCost,lotsCost,shrinkage,unit",
+        });
+      } catch {
+        ingResp = await client.get("/ingredients", {
+          "page[size]": 500,
+          "page[number]": ingPage,
+        });
+      }
+      const ingRows = ingResp.data || [];
+      for (const ing of ingRows) {
+        const ia = ing.attributes || {};
+        const calcCost = Number(ia.calculatedCost ?? 0);
+        const lotsCost = Number(ia.lotsCost ?? 0);
+        const directCost = Number(ia.cost ?? 0);
+        const effCost =
+          calcCost > 0 ? calcCost : lotsCost > 0 ? lotsCost : directCost > 0 ? directCost : 0;
+        ingredientsCostMap[String(ing.id)] = {
+          cost: effCost,
+          shrinkage: Number(ia.shrinkage ?? 0),
+        };
+      }
+      if (ingRows.length < 500) break;
+      ingPage += 1;
+    }
+  } catch {
+    // optional si la cuenta no tiene permiso /ingredients
+  }
+
+  // 2. Traer todos los productos incluyendo componentsCost, lotsCost, proportions.ingredient y productProportions (combos)
+  const rawProductEntries: Array<{
+    id: string;
+    name: string;
+    categoryId: string;
+    categoryName: string;
+    price: number;
+    directOrComponentsCost: number;
+    recipeCost: number;
+    hasRecipe: boolean;
+    bundledRefs: Array<{ bundledProductId: string; amount: number }>;
+  }> = [];
+
   let page = 1;
-  while (page <= 10) {
-    const data = await client.get("/products", {
-      "page[size]": 500,
-      "page[number]": page,
-      include: "proportions.ingredient,productCategory",
-    });
+  while (page <= 15) {
+    let data: JsonApiResponse;
+    try {
+      data = await client.get("/products", {
+        "page[size]": 500,
+        "page[number]": page,
+        include: "proportions.ingredient,productProportions,productCategory",
+        "fields[product]":
+          "name,cost,componentsCost,lotsCost,price,active,proportions,productProportions,productCategory",
+        "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
+        "fields[productProportion]": "amount,bundledProduct,product",
+        "fields[ingredient]": "name,cost,calculatedCost,unit",
+        "fields[productCategory]": "name",
+      });
+    } catch {
+      // Fallback para cuentas que restrinjan algún campo en fields[...]
+      data = await client.get("/products", {
+        "page[size]": 500,
+        "page[number]": page,
+        include: "proportions.ingredient,productCategory",
+      });
+    }
+
     const rows = data.data || [];
     const inc = indexIncluded(data.included);
 
     for (const p of rows) {
       const a = p.attributes || {};
-      const direct =
-        a.cost !== null && a.cost !== undefined ? Number(a.cost) : 0;
-      let computed = 0;
+      // En Fudo, componentsCost es el costo exacto calculado de la receta/combo que muestra el panel de Fudo
+      const componentsCost = Number(a.componentsCost ?? 0);
+      const lotsCost = Number(a.lotsCost ?? 0);
+      const directCost = Number(a.cost ?? 0);
+
+      let recipeCost = 0;
       let hasRecipe = false;
       const refs = p.relationships?.proportions?.data;
       if (Array.isArray(refs) && refs.length > 0) {
@@ -227,11 +298,46 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
             ? inc.get(`Ingredient|${ingId}`) || inc.get(ingId)
             : null;
           const ia = ing?.attributes || {};
-          if (ia.cost === null || ia.cost === undefined) continue;
+          const mapIng = ingId ? ingredientsCostMap[ingId] : undefined;
+
+          const ingCalc = Number(ia.calculatedCost ?? 0);
+          const ingDirect = Number(ia.cost ?? 0);
+          const ingUnitCost =
+            ingCalc > 0
+              ? ingCalc
+              : ingDirect > 0
+              ? ingDirect
+              : mapIng?.cost || 0;
+
+          if (ingUnitCost <= 0) continue;
           hasRecipe = true;
-          const shrink = Number(pa.appliedShrinkage || 0);
-          computed +=
-            Number(pa.amount || 0) * (1 + shrink / 100) * Number(ia.cost);
+          const shrink = Number(
+            pa.appliedShrinkage ?? pa.shrinkage ?? mapIng?.shrinkage ?? 0
+          );
+          const factor = shrink > 0 && shrink < 100 ? 1 + shrink / 100 : 1;
+          recipeCost += Number(pa.amount || 0) * factor * ingUnitCost;
+        }
+      }
+
+      // Sub-productos / combos (productProportions)
+      const bundledRefs: Array<{ bundledProductId: string; amount: number }> = [];
+      const ppRefs = p.relationships?.productProportions?.data;
+      if (Array.isArray(ppRefs) && ppRefs.length > 0) {
+        for (const ref of ppRefs) {
+          const pp =
+            inc.get(`ProductProportion|${String(ref.id)}`) ||
+            inc.get(String(ref.id));
+          if (!pp) continue;
+          const ppa = pp.attributes || {};
+          const bpRef =
+            pp.relationships?.bundledProduct?.data ||
+            pp.relationships?.product?.data;
+          const bpId =
+            bpRef && !Array.isArray(bpRef) ? String(bpRef.id) : "";
+          const amt = Number(ppa.amount || 0);
+          if (bpId && bpId !== String(p.id) && amt > 0) {
+            bundledRefs.push({ bundledProductId: bpId, amount: amt });
+          }
         }
       }
 
@@ -245,20 +351,65 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
             ?.name || "Sin categoría"
         );
 
-      const finalCost = direct > 0 ? direct : round(computed, 2);
-      products[String(p.id)] = {
+      const directOrComponentsCost =
+        componentsCost > 0
+          ? componentsCost
+          : directCost > 0
+          ? directCost
+          : lotsCost > 0
+          ? lotsCost
+          : 0;
+
+      rawProductEntries.push({
         id: String(p.id),
         name: String(a.name || "Producto").trim() || "Producto",
         categoryId: catId,
         categoryName: catName.trim() || "Sin categoría",
         price: Number(a.price || 0),
-        cost: finalCost,
-        hasRecipe: hasRecipe || direct > 0,
-      };
+        directOrComponentsCost: round(directOrComponentsCost, 4),
+        recipeCost: round(recipeCost, 4),
+        hasRecipe: hasRecipe || componentsCost > 0 || directCost > 0 || lotsCost > 0,
+        bundledRefs,
+      });
     }
 
     if (rows.length < 500) break;
     page += 1;
+  }
+
+  // 3. Primera pasada: poblar costos base (componentsCost / direct / recipe)
+  for (const entry of rawProductEntries) {
+    const baseCost =
+      entry.directOrComponentsCost > 0
+        ? entry.directOrComponentsCost
+        : entry.recipeCost > 0
+        ? entry.recipeCost
+        : 0;
+    products[entry.id] = {
+      id: entry.id,
+      name: entry.name,
+      categoryId: entry.categoryId,
+      categoryName: entry.categoryName,
+      price: entry.price,
+      cost: round(baseCost, 4),
+      hasRecipe: entry.hasRecipe,
+    };
+  }
+
+  // 4. Segunda pasada: resolver combos (productProportions) que no tenían componentsCost directo
+  for (const entry of rawProductEntries) {
+    if (products[entry.id].cost > 0 || entry.bundledRefs.length === 0) continue;
+    let comboCost = entry.recipeCost;
+    for (const ref of entry.bundledRefs) {
+      const sub = products[ref.bundledProductId];
+      if (sub && sub.cost > 0) {
+        comboCost += sub.cost * ref.amount;
+      }
+    }
+    if (comboCost > 0) {
+      products[entry.id].cost = round(comboCost, 4);
+      products[entry.id].hasRecipe = true;
+    }
   }
 
   return { products, categories };
@@ -409,14 +560,66 @@ export function buildLines(
 
       const rawItemCost =
         ia.cost !== null && ia.cost !== undefined ? Number(ia.cost) : 0;
+      const catUnitCost = catProd && catProd.cost > 0 ? catProd.cost : 0;
+
+      // Incluir costo de subitems/modificadores si la venta los trae incluidos
+      let subitemsExtraCost = 0;
+      const subRefs = item.relationships?.subitems?.data;
+      const sRefs = Array.isArray(subRefs) ? subRefs : subRefs ? [subRefs] : [];
+      for (const sRef of sRefs) {
+        const sub =
+          itemsMap.get(`Subitem|${String(sRef.id)}`) ||
+          itemsMap.get(String(sRef.id));
+        if (!sub) continue;
+        const sa = sub.attributes || {};
+        const sQty = Number(sa.quantity || 1);
+        const sCost = Number(sa.cost || 0);
+        if (sCost > 0) {
+          subitemsExtraCost += sCost;
+        } else {
+          const spRef = sub.relationships?.product?.data;
+          const spId = spRef && !Array.isArray(spRef) ? String(spRef.id) : "";
+          const sCat = spId ? catalog[spId] : undefined;
+          if (sCat && sCat.cost > 0) {
+            subitemsExtraCost += sCat.cost * sQty;
+          }
+        }
+      }
+
       let costVal = 0;
       let costIsUnit = true;
-      if (rawItemCost > 0) {
+      if (catUnitCost > 0 && rawItemCost > 0) {
+        // Si rawItemCost es muchísimo menor que el costo real de receta del catálogo (<25%),
+        // significa que la venta se cerró antes de cargar/actualizar la receta en Fudo -> usar catálogo
+        if (rawItemCost < catUnitCost * 0.25) {
+          costVal = catUnitCost;
+          costIsUnit = true;
+        } else if (
+          qty > 1 &&
+          Math.abs(rawItemCost - catUnitCost) < Math.abs(rawItemCost - catUnitCost * qty)
+        ) {
+          // rawItemCost vino como costo unitario
+          costVal = rawItemCost;
+          costIsUnit = true;
+        } else {
+          // rawItemCost vino como costo total de la línea
+          costVal = rawItemCost;
+          costIsUnit = false;
+        }
+      } else if (catUnitCost > 0) {
+        costVal = catUnitCost;
+        costIsUnit = true;
+      } else if (rawItemCost > 0) {
         costVal = rawItemCost;
         costIsUnit = false;
-      } else if (catProd && catProd.cost > 0) {
-        costVal = catProd.cost;
-        costIsUnit = true;
+      }
+
+      if (subitemsExtraCost > 0) {
+        if (costIsUnit) {
+          costVal = costVal + safeDiv(subitemsExtraCost, qty);
+        } else {
+          costVal = costVal + subitemsExtraCost;
+        }
       }
 
       const unitCost = costIsUnit ? costVal : safeDiv(costVal, qty);
@@ -500,16 +703,12 @@ export function buildLines(
           : it.qty
           ? round(it.rawPrice / it.qty, 4)
           : null;
-      const lineCost =
-        it.costIsUnit || saleMode === "unidad"
-          ? round(it.costVal * it.qty, 2)
-          : round(it.costVal, 2);
-      const unitCost =
-        it.costIsUnit || saleMode === "unidad"
-          ? round(it.costVal, 4)
-          : it.qty
-          ? round(it.costVal / it.qty, 4)
-          : null;
+      const lineCost = it.costIsUnit
+        ? round(it.costVal * it.qty, 2)
+        : saleMode === "unidad" && it.qty > 1 && it.costVal < lineTotal * 0.5 && it.costVal * it.qty <= lineTotal
+        ? round(it.costVal * it.qty, 2)
+        : round(it.costVal, 2);
+      const unitCost = it.qty ? round(lineCost / it.qty, 4) : null;
 
       return {
         product: it.producto,
@@ -642,7 +841,7 @@ export async function fetchSales(
     const resp = await client.get("/sales", {
       "filter[closedAt]": `and(gte.${start},lt.${end})`,
       include:
-        "items,items.product,items.product.productCategory,orders,payments,payments.paymentMethod",
+        "items,items.product,items.product.productCategory,items.subitems,items.subitems.product,orders,payments,payments.paymentMethod",
       "page[size]": 500,
       "page[number]": page,
       sort: "id",
@@ -1112,7 +1311,10 @@ export async function syncFudoToPostgres(params: {
              )
            ON CONFLICT (venue_id, name) DO UPDATE
              SET category_id = COALESCE(EXCLUDED.category_id, products.category_id),
-                 cost = COALESCE(EXCLUDED.cost, products.cost),
+                 cost = CASE
+                   WHEN EXCLUDED.cost IS NOT NULL AND EXCLUDED.cost > 0 THEN EXCLUDED.cost
+                   ELSE products.cost
+                 END,
                  price = COALESCE(EXCLUDED.price, products.price),
                  updated_at = now()
            RETURNING id, name`,
@@ -1121,6 +1323,25 @@ export async function syncFudoToPostgres(params: {
         for (const r of pRows.rows) {
           prodIdMap.set(String(r.name), Number(r.id));
         }
+
+        // Backfill automático de costos históricos en sale_items (ej. Octubre, Noviembre, etc.)
+        // cuando el producto ahora tiene costo real de receta/componentsCost en Fudo
+        await pg.query(
+          `UPDATE sale_items si
+              SET unit_cost = COALESCE(NULLIF(p.cost, 0), pco.cost),
+                  line_cost = ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost) * si.quantity)::numeric, 2)
+             FROM products p
+             LEFT JOIN product_cost_overrides pco
+               ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+            WHERE si.product_id = p.id
+              AND p.venue_id = $1
+              AND COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+              AND (
+                COALESCE(si.line_cost, 0) = 0
+                OR COALESCE(si.unit_cost, 0) < COALESCE(NULLIF(p.cost, 0), pco.cost) * 0.25
+              )`,
+          [venueId]
+        );
       }
 
       let salesWritten = 0;

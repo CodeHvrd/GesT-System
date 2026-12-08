@@ -17,6 +17,7 @@ import {
   evaluateScheduleStatus,
   runFullFudoAndContableSync,
 } from "@/lib/scheduler";
+import { hydrateLocalFromPostgres } from "@/lib/db/pg-sync";
 
 export async function GET(request: Request) {
   try {
@@ -172,6 +173,11 @@ export async function POST(request: Request) {
         const nowIso = new Date().toISOString();
         setSetting("last_sync", nowIso);
         saveConfig({ last_sync_at: nowIso, last_sync_status: "ok" });
+        try {
+          await hydrateLocalFromPostgres(true);
+        } catch {
+          // non-blocking cache refresh
+        }
 
         results.fudo = {
           ok: true,

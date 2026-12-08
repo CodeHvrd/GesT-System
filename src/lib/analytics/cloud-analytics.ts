@@ -321,16 +321,29 @@ async function queryPeriodMetrics(
 
   if (hasPostgresUrl()) {
     try {
+      const effCostExpr = `CASE
+        WHEN COALESCE(si.line_cost, 0) > 0
+             AND (
+               COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+               OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+             )
+          THEN si.line_cost
+        WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+          THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+        ELSE COALESCE(si.line_cost, 0)
+      END`;
       const chRows = await pgQueryAll<Record<string, unknown>>(
         `SELECT COALESCE(s.channel, 'salon') AS canal,
                 COALESCE(SUM(si.line_total), 0) AS vn,
-                COALESCE(SUM(CASE WHEN s.channel <> 'delivery' THEN si.line_cost ELSE 0 END), 0) AS cmv,
+                COALESCE(SUM(${effCostExpr}), 0) AS cmv,
                 COUNT(DISTINCT s.id) AS tkt,
                 COALESCE(SUM(si.quantity), 0) AS itm,
-                COUNT(*) FILTER (WHERE COALESCE(si.line_cost, 0) = 0 AND si.line_total > 0 AND s.channel <> 'delivery') AS sc_n,
-                COALESCE(SUM(CASE WHEN COALESCE(si.line_cost, 0) = 0 AND si.line_total > 0 AND s.channel <> 'delivery' THEN si.line_total ELSE 0 END), 0) AS sc_m
+                COUNT(*) FILTER (WHERE (${effCostExpr}) = 0 AND si.line_total > 0) AS sc_n,
+                COALESCE(SUM(CASE WHEN (${effCostExpr}) = 0 AND si.line_total > 0 THEN si.line_total ELSE 0 END), 0) AS sc_m
          FROM sales s
          JOIN sale_items si ON si.sale_id = s.id
+         LEFT JOIN products p ON p.id = si.product_id
+         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
          WHERE s.state = 'CLOSED' AND si.canceled = false
            AND s.business_date BETWEEN $1::date AND $2::date
          GROUP BY 1`,
@@ -664,18 +677,30 @@ export async function categories(
 
   if (hasPostgresUrl()) {
     try {
-      const chFilter = channel !== "todos" ? "AND s.channel = $3" : "AND s.channel <> 'delivery'";
+      const chFilter = channel !== "todos" ? "AND s.channel = $3" : "";
       const params = channel !== "todos" ? [dFrom, dTo, channel] : [dFrom, dTo];
+      const effCostExpr = `CASE
+        WHEN COALESCE(si.line_cost, 0) > 0
+             AND (
+               COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+               OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+             )
+          THEN si.line_cost
+        WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+          THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+        ELSE COALESCE(si.line_cost, 0)
+      END`;
       catRows = await pgQueryAll(
         `SELECT COALESCE(c.name, 'Sin categoría') AS categoria,
                 LOWER(COALESCE(c.name, 'sin categoria')) AS categoria_key,
                 SUM(si.line_total) AS ing,
-                SUM(si.line_cost) AS cos,
-                SUM(si.line_total - si.line_cost) AS gan,
+                SUM(${effCostExpr}) AS cos,
+                SUM(si.line_total - (${effCostExpr})) AS gan,
                 SUM(si.quantity) AS cant
          FROM sales s
          JOIN sale_items si ON si.sale_id = s.id
          LEFT JOIN products p ON p.id = si.product_id
+         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
          LEFT JOIN product_categories c ON c.id = p.category_id
          WHERE s.state = 'CLOSED' AND si.canceled = false
            AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
@@ -688,11 +713,12 @@ export async function categories(
                 COALESCE(p.name, 'Sin producto') AS producto,
                 SUM(si.quantity) AS cant,
                 SUM(si.line_total) AS ing,
-                SUM(si.line_cost) AS cos,
-                SUM(si.line_total - si.line_cost) AS gan
+                SUM(${effCostExpr}) AS cos,
+                SUM(si.line_total - (${effCostExpr})) AS gan
          FROM sales s
          JOIN sale_items si ON si.sale_id = s.id
          LEFT JOIN products p ON p.id = si.product_id
+         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
          LEFT JOIN product_categories c ON c.id = p.category_id
          WHERE s.state = 'CLOSED' AND si.canceled = false
            AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
@@ -801,14 +827,27 @@ export async function daily(
     try {
       const chFilter = channel !== "todos" ? "AND s.channel = $3" : "";
       const params = channel !== "todos" ? [dFrom, dTo, channel] : [dFrom, dTo];
+      const effCostExpr = `CASE
+        WHEN COALESCE(si.line_cost, 0) > 0
+             AND (
+               COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+               OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+             )
+          THEN si.line_cost
+        WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+          THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+        ELSE COALESCE(si.line_cost, 0)
+      END`;
       const rows = await pgQueryAll<Record<string, unknown>>(
         `SELECT s.business_date::text AS fecha,
                 COALESCE(SUM(si.line_total), 0) AS ventas,
-                COALESCE(SUM(CASE WHEN s.channel <> 'delivery' THEN si.line_cost ELSE 0 END), 0) AS cmv,
-                COALESCE(SUM(si.line_total - CASE WHEN s.channel <> 'delivery' THEN si.line_cost ELSE 0 END), 0) AS ganancia,
+                COALESCE(SUM(${effCostExpr}), 0) AS cmv,
+                COALESCE(SUM(si.line_total - (${effCostExpr})), 0) AS ganancia,
                 COUNT(DISTINCT s.id) AS tickets
          FROM sales s
          JOIN sale_items si ON si.sale_id = s.id
+         LEFT JOIN products p ON p.id = si.product_id
+         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
          WHERE s.state = 'CLOSED' AND si.canceled = false
            AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
          GROUP BY s.business_date

@@ -10,7 +10,8 @@ import {
   replaceSalesWeeks,
   confirmEntries,
 } from "../src/lib/sheets/sync";
-import { buildLines, CatalogProduct } from "../src/lib/fudo/sync";
+import { buildLines, fetchProductCatalog, CatalogProduct } from "../src/lib/fudo/sync";
+import type { FudoClient } from "../src/lib/fudo/client";
 import { executeSql, queryAll } from "../src/lib/db/local-db";
 
 describe("Google Sheets CSV & Fudo Sync Logic", () => {
@@ -136,5 +137,110 @@ describe("Google Sheets CSV & Fudo Sync Logic", () => {
     const dbSave = replaceSalesWeeks(resLinea.lines);
     expect(dbSave.inserted).toBe(1);
     expect(dbSave.weeks).toContain("2026-04-S2");
+  });
+
+  it("computes Fudo catalog CMV from componentsCost, sub-recipe calculatedCost, and combo productProportions", async () => {
+    const mockGet = async (endpoint: string) => {
+      if (endpoint === "/product-categories") {
+        return {
+          data: [{ id: "10", type: "ProductCategory", attributes: { name: "Hamburguesas" } }],
+          included: [],
+        };
+      }
+      if (endpoint === "/ingredients") {
+        return {
+          data: [
+            { id: "ing-carne", type: "Ingredient", attributes: { name: "Medallón", cost: null, calculatedCost: 1200, shrinkage: 0 } },
+            { id: "ing-pan", type: "Ingredient", attributes: { name: "Pan Brioche", cost: 400, calculatedCost: null, shrinkage: 0 } },
+          ],
+          included: [],
+        };
+      }
+      if (endpoint === "/products") {
+        return {
+          data: [
+            // Producto con receta donde Fudo devuelve componentsCost (cost: null)
+            {
+              id: "P1",
+              type: "Product",
+              attributes: { name: "Burger Doble", price: 9000, cost: null, componentsCost: 2850 },
+              relationships: { productCategory: { data: { id: "10", type: "ProductCategory" } } },
+            },
+            // Producto sin componentsCost pero con proportions hacia ingredientes con calculatedCost
+            {
+              id: "P2",
+              type: "Product",
+              attributes: { name: "Burger Simple", price: 6500, cost: null, componentsCost: null },
+              relationships: {
+                productCategory: { data: { id: "10", type: "ProductCategory" } },
+                proportions: { data: [{ id: "pr1", type: "Proportion" }, { id: "pr2", type: "Proportion" }] },
+              },
+            },
+            // Combo armado con productProportions (2x Burger Simple)
+            {
+              id: "P3",
+              type: "Product",
+              attributes: { name: "Combo x2", price: 12000, cost: null, componentsCost: null },
+              relationships: {
+                productCategory: { data: { id: "10", type: "ProductCategory" } },
+                productProportions: { data: [{ id: "pp1", type: "ProductProportion" }] },
+              },
+            },
+          ],
+          included: [
+            {
+              id: "pr1",
+              type: "Proportion",
+              attributes: { amount: 1 },
+              relationships: { ingredient: { data: { id: "ing-carne", type: "Ingredient" } } },
+            },
+            {
+              id: "pr2",
+              type: "Proportion",
+              attributes: { amount: 1 },
+              relationships: { ingredient: { data: { id: "ing-pan", type: "Ingredient" } } },
+            },
+            {
+              id: "pp1",
+              type: "ProductProportion",
+              attributes: { amount: 2 },
+              relationships: { bundledProduct: { data: { id: "P2", type: "Product" } } },
+            },
+          ],
+        };
+      }
+      return { data: [], included: [] };
+    };
+    const mockClient = {
+      get: mockGet,
+      paginate: mockGet,
+    } as unknown as FudoClient;
+
+    const { products: catalog } = await fetchProductCatalog(mockClient);
+    expect(catalog["P1"].cost).toBe(2850);
+    expect(catalog["P2"].cost).toBe(1600); // 1200 (calculatedCost) + 400
+    expect(catalog["P3"].cost).toBe(3200); // 2 * 1600 combo
+
+    // Verificar que buildLines use el costo real del catálogo cuando el item histórico tiene costo 0 o sub-costeado
+    const rawSales = [
+      {
+        id: "S2",
+        attributes: { createdAt: "2026-11-15T22:00:00Z", saleState: "CLOSED", total: 18000 },
+        relationships: { items: { data: [{ id: "I2", type: "Item" }] } },
+      },
+    ];
+    const itemsMap = new Map([
+      [
+        "I2",
+        {
+          id: "I2",
+          attributes: { price: 18000, quantity: 2, cost: 0, canceled: false },
+          relationships: { product: { data: { id: "P1" } } },
+        },
+      ],
+    ]);
+    const built = buildLines(rawSales, itemsMap, catalog);
+    expect(built.lines[0].costo).toBe(5700); // 2 * 2850
+    expect(built.lines[0].cmv_pct).toBeCloseTo(5700 / 18000, 3);
   });
 });

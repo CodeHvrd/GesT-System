@@ -36,6 +36,7 @@ import {
   GET as getInvoices,
   POST as postInvoices,
   PATCH as patchInvoices,
+  DELETE as deleteInvoices,
 } from "../src/app/api/invoices/route";
 import { POST as postScanInvoice } from "../src/app/api/invoices/scan/route";
 import { addDays, todayAr } from "../src/lib/dates";
@@ -298,6 +299,78 @@ describe("Next.js Divided API Routes & Auth Middleware", () => {
     ).json();
     expect(list.ok).toBe(true);
     expect(list.facturas[0].fecha_vencimiento).toBe(customDue);
+    expect(list.lote_sugerido.length).toBe(0);
+    expect(list.kpis.total_deuda).toBe(0);
+    expect(list.kpis.total_pagado).toBe(145800.5);
+    expect(list.pagadas.length).toBe(1);
+
+    // 5. Volver a pendiente (Deshacer) -> debe reaparecer en deuda pendiente
+    const reverted = await (
+      await patchInvoices(
+        new Request("http://localhost:3000/api/invoices", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            invoice_id: created.id,
+            estado: "pendiente",
+          }),
+        })
+      )
+    ).json();
+    expect(reverted.ok).toBe(true);
+    expect(reverted.kpis.total_deuda).toBe(145800.5);
+    expect(reverted.pagadas.length).toBe(0);
+
+    // 6. Crear segunda factura vencida y pagar ambas en lote (batch PATCH) con medio de pago y nota
+    const created2 = await (
+      await postInvoices(
+        new Request("http://localhost:3000/api/invoices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            proveedor: "Los Gringos",
+            numero_factura: "0001-00012345",
+            monto: 50000,
+            fecha_vencimiento: addDays(today, -2),
+          }),
+        })
+      )
+    ).json();
+    expect(created2.ok).toBe(true);
+    expect(created2.lote_sugerido.length).toBeGreaterThanOrEqual(1);
+
+    const batchPaid = await (
+      await patchInvoices(
+        new Request("http://localhost:3000/api/invoices", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            invoice_ids: [created.id, created2.id],
+            estado: "pagado",
+            medio_pago: "Transferencia",
+            caja_origen: "transferencia",
+            nota_pago: "Lote Martes Banco Galicia",
+          }),
+        })
+      )
+    ).json();
+    expect(batchPaid.ok).toBe(true);
+    expect(batchPaid.updated_count).toBe(2);
+    expect(batchPaid.lote_sugerido.length).toBe(0);
+    expect(batchPaid.kpis.total_deuda).toBe(0);
+    expect(batchPaid.pagadas.length).toBe(2);
+    expect(batchPaid.pagadas[0].nota_pago).toBe("Lote Martes Banco Galicia");
+
+    // 7. Eliminar factura vía DELETE /api/invoices
+    const deleted = await (
+      await deleteInvoices(
+        new Request(`http://localhost:3000/api/invoices?id=${created2.id}`, {
+          method: "DELETE",
+        })
+      )
+    ).json();
+    expect(deleted.ok).toBe(true);
+    expect(deleted.pagadas.length).toBe(1);
   });
 
   it("enforces Basic Auth in middleware when PORTAL_PASS is set, while exempting /api/healthz", () => {

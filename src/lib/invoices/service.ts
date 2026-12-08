@@ -8,6 +8,7 @@ import {
   ensurePgSchema,
 } from "@/lib/db/pg-db";
 import { externalAdd } from "@/lib/analytics/cloud-analytics";
+import { markDatabaseUpdated } from "@/lib/cache";
 import { todayAr, addDays, diffDays, parseDate } from "@/lib/dates";
 import { norm, normKey, normProvider, parseNumber, round } from "@/lib/format";
 
@@ -597,6 +598,8 @@ export async function createInvoice(input: Record<string, unknown>) {
     // En Render con Neon, SQLite es caché secundaria
   }
 
+  await markDatabaseUpdated("invoice_create");
+
   return {
     ok: true,
     id: pgId || localId || extId,
@@ -914,6 +917,8 @@ export async function updateInvoiceStatus(
     }
   }
 
+  await markDatabaseUpdated("invoice_update");
+
   return {
     ok: true,
     invoice_id: matchedRow?.id ?? invoiceId,
@@ -1032,6 +1037,8 @@ export async function deleteInvoice(invoiceId: string | number) {
       error: `No se encontró la factura (${idText}) para eliminar.`,
     };
   }
+
+  await markDatabaseUpdated("invoice_delete");
 
   return { ok: true, deleted_id: idText };
 }

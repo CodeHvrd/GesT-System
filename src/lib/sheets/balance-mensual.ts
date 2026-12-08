@@ -24,6 +24,7 @@ import {
 } from "@/lib/db/pg-db";
 import { norm, normKey, round, safeDiv } from "@/lib/format";
 import { todayArgIso } from "@/lib/dates";
+import { markDatabaseUpdated } from "@/lib/cache";
 
 export interface BalanceEmpleadoSueldo {
   empleado: string;
@@ -782,5 +783,6 @@ export async function syncBalanceMensual(params: {
   });
 
   await saveBalanceMensualSnapshot(report);
+  await markDatabaseUpdated("balance_mensual");
   return report;
 }

@@ -6,17 +6,20 @@ import {
   updateInvoicesBatch,
   updateInvoiceStatus,
 } from "@/lib/invoices/service";
-import { hydrateLocalFromPostgres } from "@/lib/db/pg-sync";
+
+export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   try {
-    await hydrateLocalFromPostgres();
     const { searchParams } = new URL(request.url);
     const estado = searchParams.get("estado") || undefined;
     const proveedor = searchParams.get("proveedor") || undefined;
 
     const report = await getInvoicesReport({ estado, proveedor });
-    return NextResponse.json({ ok: true, ...report });
+    return NextResponse.json(
+      { ok: true, ...report },
+      { headers: { "Cache-Control": "no-store, max-age=0" } }
+    );
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: (err as Error).message },

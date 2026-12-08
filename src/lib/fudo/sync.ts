@@ -196,79 +196,126 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
   const products: Record<string, CatalogProduct> = {};
   const ingredientsCostMap: Record<string, { cost: number; shrinkage: number }> = {};
 
-  try {
-    let catResp: JsonApiResponse;
+  // Ejecutar /product-categories, /ingredients y /products EN PARALELO para reducir ~3x el tiempo de sync
+  const fetchCategoriesTask = (async () => {
     try {
-      catResp = await client.get("/product-categories", {
-        "page[size]": 500,
-        include: "products",
-      });
-    } catch {
-      catResp = await client.get("/product-categories", {
-        "page[size]": 500,
-      });
-    }
-    for (const c of catResp.data || []) {
-      const cid = String(c.id);
-      categories[cid] = String(c.attributes?.name || "Sin categoría");
-      const pRefs = c.relationships?.products?.data;
-      if (Array.isArray(pRefs)) {
-        for (const pr of pRefs) {
-          if (pr?.id) productToCatId[String(pr.id)] = cid;
-        }
-      }
-    }
-  } catch {
-    // optional
-  }
-
-  // 1. Traer catálogo completo de ingredientes (incluye calculatedCost para sub-recetas y lotsCost)
-  try {
-    let ingPage = 1;
-    while (ingPage <= 10) {
-      let ingResp: JsonApiResponse;
+      let catResp: JsonApiResponse;
       try {
-        ingResp = await client.get("/ingredients", {
+        catResp = await client.get("/product-categories", {
           "page[size]": 500,
-          "page[number]": ingPage,
-          "fields[ingredient]": "name,cost,calculatedCost,lotsCost,shrinkage,unit",
+          include: "products",
         });
       } catch {
+        catResp = await client.get("/product-categories", {
+          "page[size]": 500,
+        });
+      }
+      for (const c of catResp.data || []) {
+        const cid = String(c.id);
+        categories[cid] = String(c.attributes?.name || "Sin categoría");
+        const pRefs = c.relationships?.products?.data;
+        if (Array.isArray(pRefs)) {
+          for (const pr of pRefs) {
+            if (pr?.id) productToCatId[String(pr.id)] = cid;
+          }
+        }
+      }
+    } catch {
+      // optional
+    }
+  })();
+
+  const fetchIngredientsTask = (async () => {
+    try {
+      let ingPage = 1;
+      while (ingPage <= 10) {
+        let ingResp: JsonApiResponse;
         try {
           ingResp = await client.get("/ingredients", {
             "page[size]": 500,
             "page[number]": ingPage,
-            "fields[ingredient]": "name,cost,calculatedCost,shrinkage,unit",
+            "fields[ingredient]": "name,cost,calculatedCost,lotsCost,shrinkage,unit",
           });
         } catch {
-          ingResp = await client.get("/ingredients", {
+          try {
+            ingResp = await client.get("/ingredients", {
+              "page[size]": 500,
+              "page[number]": ingPage,
+              "fields[ingredient]": "name,cost,calculatedCost,shrinkage,unit",
+            });
+          } catch {
+            ingResp = await client.get("/ingredients", {
+              "page[size]": 500,
+              "page[number]": ingPage,
+            });
+          }
+        }
+        const ingRows = ingResp.data || [];
+        for (const ing of ingRows) {
+          const ia = ing.attributes || {};
+          const calcCost = Number(ia.calculatedCost ?? ia.calculated_cost ?? 0);
+          const lotsCost = Number(ia.lotsCost ?? ia.lots_cost ?? 0);
+          const directCost = Number(ia.cost ?? 0);
+          const effCost =
+            calcCost > 0 ? calcCost : lotsCost > 0 ? lotsCost : directCost > 0 ? directCost : 0;
+          ingredientsCostMap[String(ing.id)] = {
+            cost: effCost,
+            shrinkage: Number(ia.shrinkage ?? 0),
+          };
+        }
+        if (ingRows.length < 500) break;
+        ingPage += 1;
+      }
+    } catch {
+      // optional si la cuenta no tiene permiso /ingredients
+    }
+  })();
+
+  let usedTier = "full";
+  const productPages: JsonApiResponse[] = [];
+  const fetchProductsTask = (async () => {
+    let page = 1;
+    while (page <= 15) {
+      let data: JsonApiResponse;
+      try {
+        data = await client.get("/products", {
+          "page[size]": 500,
+          "page[number]": page,
+          include: "proportions.ingredient,productProportions,productCategory",
+          "fields[product]":
+            "name,cost,componentsCost,lotsCost,price,active,proportions,productProportions",
+          "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
+          "fields[productProportion]": "amount,bundledProduct,product",
+          "fields[ingredient]": "name,cost,calculatedCost,unit",
+        });
+      } catch {
+        try {
+          usedTier = "components_minimal";
+          data = await client.get("/products", {
             "page[size]": 500,
-            "page[number]": ingPage,
+            "page[number]": page,
+            include: "proportions.ingredient,productCategory",
+            "fields[product]": "name,cost,componentsCost,price,active,proportions",
+            "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
+            "fields[ingredient]": "name,cost,calculatedCost,unit",
+          });
+        } catch {
+          usedTier = "fallback_basic";
+          data = await client.get("/products", {
+            "page[size]": 500,
+            "page[number]": page,
+            include: "proportions.ingredient,productCategory",
           });
         }
       }
-      const ingRows = ingResp.data || [];
-      for (const ing of ingRows) {
-        const ia = ing.attributes || {};
-        const calcCost = Number(ia.calculatedCost ?? ia.calculated_cost ?? 0);
-        const lotsCost = Number(ia.lotsCost ?? ia.lots_cost ?? 0);
-        const directCost = Number(ia.cost ?? 0);
-        const effCost =
-          calcCost > 0 ? calcCost : lotsCost > 0 ? lotsCost : directCost > 0 ? directCost : 0;
-        ingredientsCostMap[String(ing.id)] = {
-          cost: effCost,
-          shrinkage: Number(ia.shrinkage ?? 0),
-        };
-      }
-      if (ingRows.length < 500) break;
-      ingPage += 1;
+      productPages.push(data);
+      if ((data.data || []).length < 500) break;
+      page += 1;
     }
-  } catch {
-    // optional si la cuenta no tiene permiso /ingredients
-  }
+  })();
 
-  // 2. Traer todos los productos cumpliendo ESTRICTAMENTE el esquema OpenAPI de Fudo
-  //    (Nota: en Fudo OpenAPI `fields` tiene additionalProperties:false y NO acepta `productCategory`)
+  await Promise.all([fetchCategoriesTask, fetchIngredientsTask, fetchProductsTask]);
+
   const rawProductEntries: Array<{
     id: string;
     name: string;
@@ -282,42 +329,7 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
     bundledRefs: Array<{ bundledProductId: string; amount: number }>;
   }> = [];
 
-  let usedTier = "full";
-  let page = 1;
-  while (page <= 15) {
-    let data: JsonApiResponse;
-    try {
-      data = await client.get("/products", {
-        "page[size]": 500,
-        "page[number]": page,
-        include: "proportions.ingredient,productProportions,productCategory",
-        "fields[product]":
-          "name,cost,componentsCost,lotsCost,price,active,proportions,productProportions",
-        "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
-        "fields[productProportion]": "amount,bundledProduct,product",
-        "fields[ingredient]": "name,cost,calculatedCost,unit",
-      });
-    } catch {
-      try {
-        usedTier = "components_minimal";
-        data = await client.get("/products", {
-          "page[size]": 500,
-          "page[number]": page,
-          include: "proportions.ingredient,productCategory",
-          "fields[product]": "name,cost,componentsCost,price,active,proportions",
-          "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
-          "fields[ingredient]": "name,cost,calculatedCost,unit",
-        });
-      } catch {
-        usedTier = "fallback_basic";
-        data = await client.get("/products", {
-          "page[size]": 500,
-          "page[number]": page,
-          include: "proportions.ingredient,productCategory",
-        });
-      }
-    }
-
+  for (const data of productPages) {
     const rows = data.data || [];
     const inc = indexIncluded(data.included);
 
@@ -421,9 +433,6 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
         bundledRefs,
       });
     }
-
-    if (rows.length < 500) break;
-    page += 1;
   }
 
   // 3. Primera pasada: poblar costos base (componentsCost / direct / recipe)
@@ -895,34 +904,42 @@ export async function fetchSales(
   dFrom: string,
   dTo: string
 ) {
-  const catalogData = await fetchProductCatalog(client);
   // En Argentina (UTC-3), el día comercial empieza a las 03:00:00Z
   const start = `${dFrom}T03:00:00Z`;
   const end = `${addDays(dTo, 1)}T03:00:00Z`;
 
-  const allSales: JsonApiResource[] = [];
-  const allIncluded: JsonApiResource[] = [];
+  const fetchSalesPages = (async () => {
+    const allSales: JsonApiResource[] = [];
+    const allIncluded: JsonApiResource[] = [];
 
-  let page = 1;
-  while (page <= 40) {
-    const resp = await client.get("/sales", {
-      "filter[closedAt]": `and(gte.${start},lt.${end})`,
-      include:
-        "items,items.product,items.product.productCategory,items.subitems,items.subitems.product,orders,payments,payments.paymentMethod",
-      "page[size]": 500,
-      "page[number]": page,
-      sort: "id",
-    });
+    let page = 1;
+    while (page <= 40) {
+      const resp = await client.get("/sales", {
+        "filter[closedAt]": `and(gte.${start},lt.${end})`,
+        include:
+          "items,items.product,items.product.productCategory,items.subitems,items.subitems.product,orders,payments,payments.paymentMethod",
+        "page[size]": 500,
+        "page[number]": page,
+        sort: "id",
+      });
 
-    const pageSales = resp.data || [];
-    allSales.push(...pageSales);
-    if (resp.included && resp.included.length > 0) {
-      allIncluded.push(...resp.included);
+      const pageSales = resp.data || [];
+      allSales.push(...pageSales);
+      if (resp.included && resp.included.length > 0) {
+        allIncluded.push(...resp.included);
+      }
+
+      if (pageSales.length < 500) break;
+      page += 1;
     }
+    return { allSales, allIncluded };
+  })();
 
-    if (pageSales.length < 500) break;
-    page += 1;
-  }
+  // Descargar catálogo de productos/recetas Y ventas cerradas en PARALELO
+  const [catalogData, { allSales, allIncluded }] = await Promise.all([
+    fetchProductCatalog(client),
+    fetchSalesPages,
+  ]);
 
   const inc = indexIncluded(allIncluded);
   const built = buildLines(allSales, inc, catalogData.products);

@@ -21,6 +21,7 @@ import { hasPostgresUrl, pgQueryAll, pgQueryOne, pgExecute } from "../db/pg-db";
 import { queryAll, queryOne, executeSql } from "../db/local-db";
 import { isFixedCategory } from "./local-analytics";
 import { getContableReconciliation } from "../sheets/contable";
+import { getOrSetCached, markDatabaseUpdated } from "../cache";
 
 export type ChannelType = "todos" | "salon" | "takeaway" | "delivery";
 
@@ -240,6 +241,7 @@ export async function externalAdd(payload: Record<string, unknown>) {
           esFijo ? "mensual" : null,
         ]
       );
+      await markDatabaseUpdated("external_add");
       return { ok: true, id: row?.id || 0 };
     } catch {
       const row = await pgQueryOne<{ id: number }>(
@@ -258,6 +260,7 @@ export async function externalAdd(payload: Record<string, unknown>) {
           esFijo,
         ]
       );
+      await markDatabaseUpdated("external_add");
       return { ok: true, id: row?.id || 0 };
     }
   }
@@ -279,6 +282,7 @@ export async function externalAdd(payload: Record<string, unknown>) {
       esFijo ? 1 : 0,
     ]
   );
+  await markDatabaseUpdated("external_add");
   return { ok: true, id: Number(res.lastInsertRowid) };
 }
 
@@ -286,9 +290,11 @@ export async function externalRemove(id: number) {
   if (!id || id <= 0) return { ok: false, error: "ID inválido" };
   if (hasPostgresUrl()) {
     await pgExecute("DELETE FROM external_expenses WHERE id = $1", [id]);
+    await markDatabaseUpdated("external_del");
     return { ok: true, id };
   }
   executeSql("DELETE FROM external_expenses WHERE id = ?", [id]);
+  await markDatabaseUpdated("external_del");
   return { ok: true, id };
 }
 
@@ -319,6 +325,8 @@ async function queryPeriodMetrics(
   };
   const mediosMap = new Map<string, number>();
 
+  let extPromise: Promise<{ puntuales: number; fijos: number; total: number }> | null = null;
+
   if (hasPostgresUrl()) {
     try {
       const effCostExpr = `CASE
@@ -332,23 +340,40 @@ async function queryPeriodMetrics(
           THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
         ELSE COALESCE(si.line_cost, 0)
       END`;
-      const chRows = await pgQueryAll<Record<string, unknown>>(
-        `SELECT COALESCE(s.channel, 'salon') AS canal,
-                COALESCE(SUM(si.line_total), 0) AS vn,
-                COALESCE(SUM(${effCostExpr}), 0) AS cmv,
-                COUNT(DISTINCT s.id) AS tkt,
-                COALESCE(SUM(si.quantity), 0) AS itm,
-                COUNT(*) FILTER (WHERE (${effCostExpr}) = 0 AND si.line_total > 0) AS sc_n,
-                COALESCE(SUM(CASE WHEN (${effCostExpr}) = 0 AND si.line_total > 0 THEN si.line_total ELSE 0 END), 0) AS sc_m
-         FROM sales s
-         JOIN sale_items si ON si.sale_id = s.id
-         LEFT JOIN products p ON p.id = si.product_id
-         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
-         WHERE s.state = 'CLOSED' AND si.canceled = false
-           AND s.business_date BETWEEN $1::date AND $2::date
-         GROUP BY 1`,
-        [dFrom, dTo]
-      );
+      extPromise = externalTotals(dFrom, dTo);
+      const [chRows, pmRows, expRows] = await Promise.all([
+        pgQueryAll<Record<string, unknown>>(
+          `SELECT COALESCE(s.channel, 'salon') AS canal,
+                  COALESCE(SUM(si.line_total), 0) AS vn,
+                  COALESCE(SUM(${effCostExpr}), 0) AS cmv,
+                  COUNT(DISTINCT s.id) AS tkt,
+                  COALESCE(SUM(si.quantity), 0) AS itm,
+                  COUNT(*) FILTER (WHERE (${effCostExpr}) = 0 AND si.line_total > 0) AS sc_n,
+                  COALESCE(SUM(CASE WHEN (${effCostExpr}) = 0 AND si.line_total > 0 THEN si.line_total ELSE 0 END), 0) AS sc_m
+           FROM sales s
+           JOIN sale_items si ON si.sale_id = s.id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+           WHERE s.state = 'CLOSED' AND si.canceled = false
+             AND s.business_date BETWEEN $1::date AND $2::date
+           GROUP BY 1`,
+          [dFrom, dTo]
+        ),
+        pgQueryAll<Record<string, unknown>>(
+          `SELECT m.key AS metodo, SUM((m.value)::numeric) AS monto
+           FROM sales s,
+                LATERAL jsonb_each_text(COALESCE(s.payload->'payments_summary'->'methods', '{}'::jsonb)) AS m
+           WHERE s.state = 'CLOSED' AND s.business_date BETWEEN $1::date AND $2::date
+           GROUP BY 1`,
+          [dFrom, dTo]
+        ),
+        pgQueryAll<Record<string, unknown>>(
+          `SELECT source, COALESCE(category_name, '') AS categoria, amount
+           FROM expenses
+           WHERE expense_date BETWEEN $1::date AND $2::date`,
+          [dFrom, dTo]
+        ),
+      ]);
       for (const r of chRows) {
         const c = normalizeChannel(String(r.canal || "salon"));
         const vn = Number(r.vn || 0);
@@ -370,25 +395,11 @@ async function queryPeriodMetrics(
         }
       }
 
-      const pmRows = await pgQueryAll<Record<string, unknown>>(
-        `SELECT m.key AS metodo, SUM((m.value)::numeric) AS monto
-         FROM sales s,
-              LATERAL jsonb_each_text(COALESCE(s.payload->'payments_summary'->'methods', '{}'::jsonb)) AS m
-         WHERE s.state = 'CLOSED' AND s.business_date BETWEEN $1::date AND $2::date
-         GROUP BY 1`,
-        [dFrom, dTo]
-      );
       for (const r of pmRows) {
         const k = String(r.metodo || "Otro");
         mediosMap.set(k, (mediosMap.get(k) || 0) + Number(r.monto || 0));
       }
 
-      const expRows = await pgQueryAll<Record<string, unknown>>(
-        `SELECT source, COALESCE(category_name, '') AS categoria, amount
-         FROM expenses
-         WHERE expense_date BETWEEN $1::date AND $2::date`,
-        [dFrom, dTo]
-      );
       for (const e of expRows) {
         const m = Number(e.amount || 0);
         if (String(e.source) === "fudo") {
@@ -479,7 +490,7 @@ async function queryPeriodMetrics(
     }
   }
 
-  const ext = await externalTotals(dFrom, dTo);
+  const ext = extPromise ? await extPromise : await externalTotals(dFrom, dTo);
   const fijosTotales = gastosPlanillaFijos + ext.fijos;
   const gastosCajaTotales =
     (gastosPlanillaTotal > 0 ? gastosPlanillaTotal : gastosFudo) + ext.total;
@@ -569,14 +580,15 @@ function diffMetric(cur: number, prev: number) {
   };
 }
 
-export async function summary(
+function buildSummaryPayload(
   dFrom: string,
   dTo: string,
-  channel: ChannelType = "todos"
+  channel: ChannelType,
+  pFrom: string,
+  pTo: string,
+  cur: Awaited<ReturnType<typeof queryPeriodMetrics>>,
+  prev: Awaited<ReturnType<typeof queryPeriodMetrics>>
 ) {
-  const cur = await queryPeriodMetrics(dFrom, dTo, channel);
-  const [pFrom, pTo] = previousRange(dFrom, dTo);
-  const prev = await queryPeriodMetrics(pFrom, pTo, channel);
   const cfg = loadConfig();
 
   return {
@@ -623,14 +635,10 @@ export async function summary(
   };
 }
 
-export async function progress(
-  dFrom: string,
-  dTo: string,
-  channel: ChannelType = "todos"
+function buildProgressPayload(
+  cur: Awaited<ReturnType<typeof queryPeriodMetrics>>,
+  prev: Awaited<ReturnType<typeof queryPeriodMetrics>>
 ) {
-  const cur = await queryPeriodMetrics(dFrom, dTo, channel);
-  const [pFrom, pTo] = previousRange(dFrom, dTo);
-  const prev = await queryPeriodMetrics(pFrom, pTo, channel);
   const metaVentas = prev.ventas_netas > 0 ? prev.ventas_netas * 1.05 : cur.ventas_netas || 1000000;
   const avanceVentasPct = safeDiv(cur.ventas_netas, metaVentas);
 
@@ -646,6 +654,32 @@ export async function progress(
       ? round(safeDiv(cur.ganancia_bruta, cur.gastos_fijos_totales), 4)
       : 1,
   };
+}
+
+export async function summary(
+  dFrom: string,
+  dTo: string,
+  channel: ChannelType = "todos"
+) {
+  const [pFrom, pTo] = previousRange(dFrom, dTo);
+  const [cur, prev] = await Promise.all([
+    queryPeriodMetrics(dFrom, dTo, channel),
+    queryPeriodMetrics(pFrom, pTo, channel),
+  ]);
+  return buildSummaryPayload(dFrom, dTo, channel, pFrom, pTo, cur, prev);
+}
+
+export async function progress(
+  dFrom: string,
+  dTo: string,
+  channel: ChannelType = "todos"
+) {
+  const [pFrom, pTo] = previousRange(dFrom, dTo);
+  const [cur, prev] = await Promise.all([
+    queryPeriodMetrics(dFrom, dTo, channel),
+    queryPeriodMetrics(pFrom, pTo, channel),
+  ]);
+  return buildProgressPayload(cur, prev);
 }
 
 export async function categories(
@@ -690,42 +724,44 @@ export async function categories(
           THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
         ELSE COALESCE(si.line_cost, 0)
       END`;
-      catRows = await pgQueryAll(
-        `SELECT COALESCE(c.name, 'Sin categoría') AS categoria,
-                LOWER(COALESCE(c.name, 'sin categoria')) AS categoria_key,
-                SUM(si.line_total) AS ing,
-                SUM(${effCostExpr}) AS cos,
-                SUM(si.line_total - (${effCostExpr})) AS gan,
-                SUM(si.quantity) AS cant
-         FROM sales s
-         JOIN sale_items si ON si.sale_id = s.id
-         LEFT JOIN products p ON p.id = si.product_id
-         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
-         LEFT JOIN product_categories c ON c.id = p.category_id
-         WHERE s.state = 'CLOSED' AND si.canceled = false
-           AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
-         GROUP BY 1, 2
-         ORDER BY ing DESC`,
-        params
-      );
-      prodRows = await pgQueryAll(
-        `SELECT LOWER(COALESCE(c.name, 'sin categoria')) AS categoria_key,
-                COALESCE(p.name, 'Sin producto') AS producto,
-                SUM(si.quantity) AS cant,
-                SUM(si.line_total) AS ing,
-                SUM(${effCostExpr}) AS cos,
-                SUM(si.line_total - (${effCostExpr})) AS gan
-         FROM sales s
-         JOIN sale_items si ON si.sale_id = s.id
-         LEFT JOIN products p ON p.id = si.product_id
-         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
-         LEFT JOIN product_categories c ON c.id = p.category_id
-         WHERE s.state = 'CLOSED' AND si.canceled = false
-           AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
-         GROUP BY 1, 2
-         ORDER BY ing DESC`,
-        params
-      );
+      [catRows, prodRows] = await Promise.all([
+        pgQueryAll<(typeof catRows)[number]>(
+          `SELECT COALESCE(c.name, 'Sin categoría') AS categoria,
+                  LOWER(COALESCE(c.name, 'sin categoria')) AS categoria_key,
+                  SUM(si.line_total) AS ing,
+                  SUM(${effCostExpr}) AS cos,
+                  SUM(si.line_total - (${effCostExpr})) AS gan,
+                  SUM(si.quantity) AS cant
+           FROM sales s
+           JOIN sale_items si ON si.sale_id = s.id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+           LEFT JOIN product_categories c ON c.id = p.category_id
+           WHERE s.state = 'CLOSED' AND si.canceled = false
+             AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
+           GROUP BY 1, 2
+           ORDER BY ing DESC`,
+          params
+        ),
+        pgQueryAll<(typeof prodRows)[number]>(
+          `SELECT LOWER(COALESCE(c.name, 'sin categoria')) AS categoria_key,
+                  COALESCE(p.name, 'Sin producto') AS producto,
+                  SUM(si.quantity) AS cant,
+                  SUM(si.line_total) AS ing,
+                  SUM(${effCostExpr}) AS cos,
+                  SUM(si.line_total - (${effCostExpr})) AS gan
+           FROM sales s
+           JOIN sale_items si ON si.sale_id = s.id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+           LEFT JOIN product_categories c ON c.id = p.category_id
+           WHERE s.state = 'CLOSED' AND si.canceled = false
+             AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
+           GROUP BY 1, 2
+           ORDER BY ing DESC`,
+          params
+        ),
+      ]);
     } catch {
       catRows = [];
     }
@@ -838,29 +874,31 @@ export async function daily(
           THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
         ELSE COALESCE(si.line_cost, 0)
       END`;
-      const rows = await pgQueryAll<Record<string, unknown>>(
-        `SELECT s.business_date::text AS fecha,
-                COALESCE(SUM(si.line_total), 0) AS ventas,
-                COALESCE(SUM(${effCostExpr}), 0) AS cmv,
-                COALESCE(SUM(si.line_total - (${effCostExpr})), 0) AS ganancia,
-                COUNT(DISTINCT s.id) AS tickets
-         FROM sales s
-         JOIN sale_items si ON si.sale_id = s.id
-         LEFT JOIN products p ON p.id = si.product_id
-         LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
-         WHERE s.state = 'CLOSED' AND si.canceled = false
-           AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
-         GROUP BY s.business_date
-         ORDER BY s.business_date ASC`,
-        params
-      );
-      const expRows = await pgQueryAll<Record<string, unknown>>(
-        `SELECT expense_date::text AS fecha, COALESCE(SUM(amount), 0) AS gastos
-         FROM expenses
-         WHERE expense_date BETWEEN $1::date AND $2::date
-         GROUP BY expense_date`,
-        [dFrom, dTo]
-      );
+      const [rows, expRows] = await Promise.all([
+        pgQueryAll<Record<string, unknown>>(
+          `SELECT s.business_date::text AS fecha,
+                  COALESCE(SUM(si.line_total), 0) AS ventas,
+                  COALESCE(SUM(${effCostExpr}), 0) AS cmv,
+                  COALESCE(SUM(si.line_total - (${effCostExpr})), 0) AS ganancia,
+                  COUNT(DISTINCT s.id) AS tickets
+           FROM sales s
+           JOIN sale_items si ON si.sale_id = s.id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+           WHERE s.state = 'CLOSED' AND si.canceled = false
+             AND s.business_date BETWEEN $1::date AND $2::date ${chFilter}
+           GROUP BY s.business_date
+           ORDER BY s.business_date ASC`,
+          params
+        ),
+        pgQueryAll<Record<string, unknown>>(
+          `SELECT expense_date::text AS fecha, COALESCE(SUM(amount), 0) AS gastos
+           FROM expenses
+           WHERE expense_date BETWEEN $1::date AND $2::date
+           GROUP BY expense_date`,
+          [dFrom, dTo]
+        ),
+      ]);
       const expMap = new Map(expRows.map((e) => [String(e.fecha), Number(e.gastos || 0)]));
       return rows.map((r) => ({
         fecha: String(r.fecha),
@@ -930,27 +968,29 @@ export async function reconcileProviders(dFrom: string, dTo: string) {
 
   if (hasPostgresUrl()) {
     try {
-      fudoRows = await pgQueryAll(
-        `SELECT COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
-                LOWER(COALESCE(p.name, NULLIF(e.description, ''), 'sin proveedor')) AS proveedor_key,
-                SUM(e.amount) AS tot, COUNT(*) AS n
-         FROM expenses e
-         LEFT JOIN providers p ON p.id = e.provider_id
-         WHERE e.source = 'fudo' AND e.expense_date BETWEEN $1::date AND $2::date
-         GROUP BY 1, 2`,
-        [dFrom, dTo]
-      );
-      sheetRows = await pgQueryAll(
-        `SELECT COALESCE(NULLIF(e.description, ''), NULLIF(e.payload->>'subcategoria', ''), 'Sin proveedor') AS proveedor,
-                LOWER(COALESCE(NULLIF(e.description, ''), NULLIF(e.payload->>'subcategoria', ''), 'sin proveedor')) AS proveedor_key,
-                SUM(e.amount) AS tot, COUNT(*) AS n
-         FROM expenses e
-         WHERE e.source = 'sheet'
-           AND LOWER(COALESCE(e.category_name, '')) LIKE 'reposic%'
-           AND e.expense_date BETWEEN $1::date AND $2::date
-         GROUP BY 1, 2`,
-        [dFrom, dTo]
-      );
+      [fudoRows, sheetRows] = await Promise.all([
+        pgQueryAll<(typeof fudoRows)[number]>(
+          `SELECT COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
+                  LOWER(COALESCE(p.name, NULLIF(e.description, ''), 'sin proveedor')) AS proveedor_key,
+                  SUM(e.amount) AS tot, COUNT(*) AS n
+           FROM expenses e
+           LEFT JOIN providers p ON p.id = e.provider_id
+           WHERE e.source = 'fudo' AND e.expense_date BETWEEN $1::date AND $2::date
+           GROUP BY 1, 2`,
+          [dFrom, dTo]
+        ),
+        pgQueryAll<(typeof sheetRows)[number]>(
+          `SELECT COALESCE(NULLIF(e.description, ''), NULLIF(e.payload->>'subcategoria', ''), 'Sin proveedor') AS proveedor,
+                  LOWER(COALESCE(NULLIF(e.description, ''), NULLIF(e.payload->>'subcategoria', ''), 'sin proveedor')) AS proveedor_key,
+                  SUM(e.amount) AS tot, COUNT(*) AS n
+           FROM expenses e
+           WHERE e.source = 'sheet'
+             AND LOWER(COALESCE(e.category_name, '')) LIKE 'reposic%'
+             AND e.expense_date BETWEEN $1::date AND $2::date
+           GROUP BY 1, 2`,
+          [dFrom, dTo]
+        ),
+      ]);
     } catch {
       fudoRows = [];
       sheetRows = [];
@@ -1047,58 +1087,67 @@ export async function reconcileProviders(dFrom: string, dTo: string) {
 export async function expensesDetail(dFrom: string, dTo: string) {
   let fudoMovs: Array<Record<string, unknown>> = [];
   let sheetMovs: Array<Record<string, unknown>> = [];
-
-  if (hasPostgresUrl()) {
-    try {
-      fudoMovs = await pgQueryAll(
-        `SELECT e.id, e.expense_date::text AS fecha,
-                COALESCE(e.category_name, 'Compras y proveedores') AS categoria,
-                COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
-                COALESCE(e.description, '') AS descripcion,
-                e.amount::float AS monto, 'Efectivo' AS medio_pago, 'fudo' AS origen
-         FROM expenses e
-         LEFT JOIN providers p ON p.id = e.provider_id
-         WHERE e.source = 'fudo' AND e.expense_date BETWEEN $1::date AND $2::date
-         ORDER BY e.expense_date DESC LIMIT 250`,
-        [dFrom, dTo]
-      );
-      sheetMovs = await pgQueryAll(
-        `SELECT e.id, e.expense_date::text AS fecha,
-                COALESCE(e.category_name, 'Sin categoría') AS categoria,
-                COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
-                COALESCE(e.description, '') AS descripcion,
-                e.amount::float AS monto, 'Efectivo' AS medio_pago, 'planilla' AS origen
-         FROM expenses e
-         LEFT JOIN providers p ON p.id = e.provider_id
-         WHERE e.source = 'sheet' AND e.expense_date BETWEEN $1::date AND $2::date
-         ORDER BY e.expense_date DESC LIMIT 250`,
-        [dFrom, dTo]
-      );
-    } catch {
-      fudoMovs = [];
-      sheetMovs = [];
-    }
-  } else {
-    fudoMovs = queryAll(
-      `SELECT id, fecha, categoria, proveedor, descripcion, monto, medio_pago, 'fudo' AS origen
-       FROM fudo_expenses
-       WHERE fecha BETWEEN ? AND ? AND estado != 'canceled'
-       ORDER BY fecha DESC LIMIT 250`,
-      [dFrom, dTo]
-    );
-    sheetMovs = queryAll(
-      `SELECT id, fecha, categoria, proveedor, descripcion, monto, medio_pago, 'planilla' AS origen
-       FROM expenses
-       WHERE fecha BETWEEN ? AND ?
-       ORDER BY fecha DESC LIMIT 250`,
-      [dFrom, dTo]
-    );
-  }
-
-  const ext = await externalTotals(dFrom, dTo);
-  const reconciliacion = await reconcileProviders(dFrom, dTo);
   const activeMesKey = dTo ? dTo.slice(0, 7) : todayAr().slice(0, 7);
-  const contableResumen = await getContableReconciliation(activeMesKey);
+
+  const [movsPair, ext, reconciliacion, contableResumen] = await Promise.all([
+    (async () => {
+      if (hasPostgresUrl()) {
+        try {
+          const [fm, sm] = await Promise.all([
+            pgQueryAll<Record<string, unknown>>(
+              `SELECT e.id, e.expense_date::text AS fecha,
+                      COALESCE(e.category_name, 'Compras y proveedores') AS categoria,
+                      COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
+                      COALESCE(e.description, '') AS descripcion,
+                      e.amount::float AS monto, 'Efectivo' AS medio_pago, 'fudo' AS origen
+               FROM expenses e
+               LEFT JOIN providers p ON p.id = e.provider_id
+               WHERE e.source = 'fudo' AND e.expense_date BETWEEN $1::date AND $2::date
+               ORDER BY e.expense_date DESC LIMIT 250`,
+              [dFrom, dTo]
+            ),
+            pgQueryAll<Record<string, unknown>>(
+              `SELECT e.id, e.expense_date::text AS fecha,
+                      COALESCE(e.category_name, 'Sin categoría') AS categoria,
+                      COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
+                      COALESCE(e.description, '') AS descripcion,
+                      e.amount::float AS monto, 'Efectivo' AS medio_pago, 'planilla' AS origen
+               FROM expenses e
+               LEFT JOIN providers p ON p.id = e.provider_id
+               WHERE e.source = 'sheet' AND e.expense_date BETWEEN $1::date AND $2::date
+               ORDER BY e.expense_date DESC LIMIT 250`,
+              [dFrom, dTo]
+            ),
+          ]);
+          return { fm, sm };
+        } catch {
+          return { fm: [], sm: [] };
+        }
+      }
+      return {
+        fm: queryAll<Record<string, unknown>>(
+          `SELECT id, fecha, categoria, proveedor, descripcion, monto, medio_pago, 'fudo' AS origen
+           FROM fudo_expenses
+           WHERE fecha BETWEEN ? AND ? AND estado != 'canceled'
+           ORDER BY fecha DESC LIMIT 250`,
+          [dFrom, dTo]
+        ),
+        sm: queryAll<Record<string, unknown>>(
+          `SELECT id, fecha, categoria, proveedor, descripcion, monto, medio_pago, 'planilla' AS origen
+           FROM expenses
+           WHERE fecha BETWEEN ? AND ?
+           ORDER BY fecha DESC LIMIT 250`,
+          [dFrom, dTo]
+        ),
+      };
+    })(),
+    externalTotals(dFrom, dTo),
+    reconcileProviders(dFrom, dTo),
+    getContableReconciliation(activeMesKey),
+  ]);
+
+  fudoMovs = movsPair.fm;
+  sheetMovs = movsPair.sm;
 
   const totalFudo = fudoMovs.reduce((a, r) => a + Number(r.monto || 0), 0);
   let totalPlanillaRepo = 0;
@@ -1238,46 +1287,131 @@ export async function expensesDetail(dFrom: string, dTo: string) {
 }
 
 export async function expensesCross(monthsCount = 6) {
-  const today = todayAr();
-  const [y, m] = today.slice(0, 7).split("-").map(Number);
-  const months: string[] = [];
-  for (let i = monthsCount - 1; i >= 0; i--) {
-    const dt = new Date(Date.UTC(y, m - 1 - i, 1));
-    const mk = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`;
-    months.push(mk);
-  }
+  return getOrSetCached(`expensesCross:${monthsCount}`, 60_000, async () => {
+    const today = todayAr();
+    const [y, m] = today.slice(0, 7).split("-").map(Number);
+    const months: string[] = [];
+    for (let i = monthsCount - 1; i >= 0; i--) {
+      const dt = new Date(Date.UTC(y, m - 1 - i, 1));
+      const mk = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`;
+      months.push(mk);
+    }
 
-  const series = [];
-  for (const mk of months) {
-    const [yr, mo] = mk.split("-").map(Number);
-    const lastDay = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
-    const dFrom = `${mk}-01`;
-    const dTo = `${mk}-${String(lastDay).padStart(2, "0")}`;
-    const mMetrics = await queryPeriodMetrics(dFrom, dTo, "todos");
-    series.push({
-      mes_key: mk,
-      label: monthLabel(mk),
-      ventas: mMetrics.ventas_netas,
-      cmv: mMetrics.cmv,
-      gastos_fudo: mMetrics.gastos_fudo,
-      gastos_planilla: mMetrics.gastos_planilla_total,
-      gastos_externos: round(
-        mMetrics.gastos_externos_puntuales + mMetrics.gastos_externos_fijos
-      ),
-      ganancia_neta: mMetrics.ganancia_neta,
-    });
-  }
-  return series;
+    if (hasPostgresUrl() && months.length > 0) {
+      const startRange = `${months[0]}-01`;
+      const [lastY, lastM] = months[months.length - 1].split("-").map(Number);
+      const lastDay = new Date(Date.UTC(lastY, lastM, 0)).getUTCDate();
+      const endRange = `${months[months.length - 1]}-${String(lastDay).padStart(2, "0")}`;
+
+      const effCostExpr = `CASE
+        WHEN COALESCE(si.line_cost, 0) > 0
+             AND (
+               COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+               OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+             )
+          THEN si.line_cost
+        WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+          THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+        ELSE COALESCE(si.line_cost, 0)
+      END`;
+
+      try {
+        const [salesRows, expRows, extRows] = await Promise.all([
+          pgQueryAll<{ mes_key: string; ventas: number; cmv: number }>(
+            `SELECT to_char(s.business_date, 'YYYY-MM') AS mes_key,
+                    COALESCE(SUM(si.line_total), 0)::float AS ventas,
+                    COALESCE(SUM(${effCostExpr}), 0)::float AS cmv
+             FROM sales s
+             JOIN sale_items si ON si.sale_id = s.id
+             LEFT JOIN products p ON p.id = si.product_id
+             LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+             WHERE s.state = 'CLOSED' AND si.canceled = false
+               AND s.business_date BETWEEN $1::date AND $2::date
+             GROUP BY 1`,
+            [startRange, endRange]
+          ),
+          pgQueryAll<{ mes_key: string; source: string; total: number }>(
+            `SELECT to_char(expense_date, 'YYYY-MM') AS mes_key,
+                    source,
+                    COALESCE(SUM(amount), 0)::float AS total
+             FROM expenses
+             WHERE expense_date BETWEEN $1::date AND $2::date
+             GROUP BY 1, 2`,
+            [startRange, endRange]
+          ),
+          pgQueryAll<{ mes_key: string; total: number }>(
+            `SELECT to_char(COALESCE(expense_date, start_date), 'YYYY-MM') AS mes_key,
+                    COALESCE(SUM(amount), 0)::float AS total
+             FROM external_expenses
+             WHERE COALESCE(expense_date, start_date) BETWEEN $1::date AND $2::date
+             GROUP BY 1`,
+            [startRange, endRange]
+          ).catch(() => []),
+        ]);
+
+        const salesMap = new Map(salesRows.map((r) => [r.mes_key, r]));
+        const fudoMap = new Map<string, number>();
+        const sheetMap = new Map<string, number>();
+        for (const e of expRows) {
+          if (e.source === "fudo") fudoMap.set(e.mes_key, Number(e.total || 0));
+          else if (e.source === "sheet") sheetMap.set(e.mes_key, Number(e.total || 0));
+        }
+        const extMap = new Map(extRows.map((r) => [r.mes_key, Number(r.total || 0)]));
+
+        return months.map((mk) => {
+          const s = salesMap.get(mk);
+          const ventas = round(Number(s?.ventas || 0));
+          const cmvVal = round(Number(s?.cmv || 0));
+          const gFudo = round(fudoMap.get(mk) || 0);
+          const gSheet = round(sheetMap.get(mk) || 0);
+          const gExt = round(extMap.get(mk) || 0);
+          return {
+            mes_key: mk,
+            label: monthLabel(mk),
+            ventas,
+            cmv: cmvVal,
+            gastos_fudo: gFudo,
+            gastos_planilla: gSheet,
+            gastos_externos: gExt,
+            ganancia_neta: round(ventas - cmvVal - gExt),
+          };
+        });
+      } catch {
+        // Fallback al método mes a mes si el esquema difiere
+      }
+    }
+
+    const series = [];
+    for (const mk of months) {
+      const [yr, mo] = mk.split("-").map(Number);
+      const lastDay = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
+      const dFrom = `${mk}-01`;
+      const dTo = `${mk}-${String(lastDay).padStart(2, "0")}`;
+      const mMetrics = await queryPeriodMetrics(dFrom, dTo, "todos");
+      series.push({
+        mes_key: mk,
+        label: monthLabel(mk),
+        ventas: mMetrics.ventas_netas,
+        cmv: mMetrics.cmv,
+        gastos_fudo: mMetrics.gastos_fudo,
+        gastos_planilla: mMetrics.gastos_planilla_total,
+        gastos_externos: round(
+          mMetrics.gastos_externos_puntuales + mMetrics.gastos_externos_fijos
+        ),
+        ganancia_neta: mMetrics.ganancia_neta,
+      });
+    }
+    return series;
+  });
 }
 
-export async function review(
+function buildReviewFromData(
   dFrom: string,
   dTo: string,
-  channel: ChannelType = "todos"
+  sum: Awaited<ReturnType<typeof summary>>,
+  cats: Awaited<ReturnType<typeof categories>>,
+  expDet: Awaited<ReturnType<typeof expensesDetail>>
 ) {
-  const sum = await summary(dFrom, dTo, channel);
-  const cats = await categories(dFrom, dTo, channel);
-  const expDet = await expensesDetail(dFrom, dTo);
   const k = sum.kpis;
   const cfg = loadConfig();
   const targetGral = Number(cfg.cmv_objetivo_general || 0.35);
@@ -1439,6 +1573,19 @@ export async function review(
   };
 }
 
+export async function review(
+  dFrom: string,
+  dTo: string,
+  channel: ChannelType = "todos"
+) {
+  const [sum, cats, expDet] = await Promise.all([
+    summary(dFrom, dTo, channel),
+    categories(dFrom, dTo, channel),
+    expensesDetail(dFrom, dTo),
+  ]);
+  return buildReviewFromData(dFrom, dTo, sum, cats, expDet);
+}
+
 export async function meta() {
   const cfg = loadConfig();
   let lastSync: string | null = null;
@@ -1447,14 +1594,16 @@ export async function meta() {
 
   if (hasPostgresUrl()) {
     try {
-      const r = await pgQueryOne<{ min_d: string; max_d: string }>(
-        "SELECT MIN(business_date)::text AS min_d, MAX(business_date)::text AS max_d FROM sales"
-      );
+      const [r, sr] = await Promise.all([
+        pgQueryOne<{ min_d: string; max_d: string }>(
+          "SELECT MIN(business_date)::text AS min_d, MAX(business_date)::text AS max_d FROM sales"
+        ),
+        pgQueryOne<{ finished_at: string }>(
+          "SELECT finished_at::text AS finished_at FROM sync_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+        ),
+      ]);
       if (r?.min_d) minDate = r.min_d;
       if (r?.max_d) maxDate = r.max_d;
-      const sr = await pgQueryOne<{ finished_at: string }>(
-        "SELECT finished_at::text AS finished_at FROM sync_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
-      );
       if (sr?.finished_at) lastSync = sr.finished_at;
     } catch {
       // ignore
@@ -1496,32 +1645,50 @@ export async function dashboard(params: {
   const rawCh = normKey(params.canal || "todos") as ChannelType;
   const channel: ChannelType = VALID_CHANNELS.includes(rawCh) ? rawCh : "todos";
 
-  const [sumData, progData, catData, dailyData, expDetail, expCross, extList, revData, metaData] =
-    await Promise.all([
-      summary(dFrom, dTo, channel),
-      progress(dFrom, dTo, channel),
-      categories(dFrom, dTo, channel),
-      daily(dFrom, dTo, channel),
-      expensesDetail(dFrom, dTo),
-      expensesCross(6),
-      externalList(dFrom, dTo),
-      review(dFrom, dTo, channel),
-      meta(),
-    ]);
+  return getOrSetCached(
+    `dashboard:${dFrom}:${dTo}:${channel}`,
+    60_000,
+    async () => {
+      const [pFrom, pTo] = previousRange(dFrom, dTo);
+      const [cur, prev, catData, dailyData, expDetail, expCross, extList, metaData] =
+        await Promise.all([
+          queryPeriodMetrics(dFrom, dTo, channel),
+          queryPeriodMetrics(pFrom, pTo, channel),
+          categories(dFrom, dTo, channel),
+          daily(dFrom, dTo, channel),
+          expensesDetail(dFrom, dTo),
+          expensesCross(6),
+          externalList(dFrom, dTo),
+          meta(),
+        ]);
 
-  return {
-    meta: metaData,
-    periodo: sumData.periodo,
-    periodo_anterior: sumData.periodo_anterior,
-    summary: sumData,
-    progress: progData,
-    categories: catData,
-    daily: dailyData,
-    expenses: {
-      ...expDetail,
-      cross_mensual: expCross,
-      externos_lista: extList,
-    },
-    review: revData,
-  };
+      const sumData = buildSummaryPayload(
+        dFrom,
+        dTo,
+        channel,
+        pFrom,
+        pTo,
+        cur,
+        prev
+      );
+      const progData = buildProgressPayload(cur, prev);
+      const revData = buildReviewFromData(dFrom, dTo, sumData, catData, expDetail);
+
+      return {
+        meta: metaData,
+        periodo: sumData.periodo,
+        periodo_anterior: sumData.periodo_anterior,
+        summary: sumData,
+        progress: progData,
+        categories: catData,
+        daily: dailyData,
+        expenses: {
+          ...expDetail,
+          cross_mensual: expCross,
+          externos_lista: extList,
+        },
+        review: revData,
+      };
+    }
+  );
 }

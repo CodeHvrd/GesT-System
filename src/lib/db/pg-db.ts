@@ -4,6 +4,8 @@ import { Pool, type PoolClient } from "pg";
 import { ROOT_DIR } from "../config";
 
 let pool: Pool | null = null;
+let pgSchemaEnsured = false;
+let pgSchemaPromise: Promise<void> | null = null;
 
 export function loadEnvFile(envPath: string = path.join(ROOT_DIR, ".env")): void {
   if (!fs.existsSync(envPath)) return;
@@ -49,7 +51,8 @@ export function getPgPool(): Pool {
   if (!pool) {
     pool = new Pool({
       connectionString: getDatabaseUrl(false),
-      max: 5,
+      max: 12,
+      idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 15000,
     });
   }
@@ -96,8 +99,9 @@ export async function pgExecute(
 }
 
 export async function ensurePgSchema(): Promise<void> {
-  if (!hasPostgresUrl()) return;
-  await withPg(async (client) => {
+  if (!hasPostgresUrl() || pgSchemaEnsured) return;
+  if (pgSchemaPromise) return pgSchemaPromise;
+  pgSchemaPromise = withPg(async (client) => {
     await client.query(`
       CREATE TABLE IF NOT EXISTS supplier_invoices (
         id                BIGSERIAL PRIMARY KEY,
@@ -140,7 +144,12 @@ export async function ensurePgSchema(): Promise<void> {
         actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
       );
     `);
+    pgSchemaEnsured = true;
+  }).catch((err) => {
+    pgSchemaPromise = null;
+    throw err;
   });
+  return pgSchemaPromise;
 }
 
 export async function pgHealthCheck(): Promise<boolean> {

@@ -17,8 +17,9 @@ import {
   queryOne,
   runTransaction,
 } from "../db/local-db";
-import { hasPostgresUrl, pgExecute, pgQueryAll, pgQueryOne } from "../db/pg-db";
+import { hasPostgresUrl, pgExecute, pgQueryAll, pgQueryOne, withPg } from "../db/pg-db";
 import { isFixedCategory } from "../analytics/local-analytics";
+import { markDatabaseUpdated } from "../cache";
 
 export const CONTABLE_SHEET_ID = "1gNitzY7n44UYr1FP-RFpIPchRT4A1oSh";
 export const CONTABLE_DEFAULT_GID = 1313414032;
@@ -847,8 +848,10 @@ export async function fetchContableTabCsv(
   }
 }
 
+let pgContableTableEnsured = false;
+
 async function ensurePgContableTable() {
-  if (!hasPostgresUrl()) return;
+  if (!hasPostgresUrl() || pgContableTableEnsured) return;
   await pgExecute(`
     CREATE TABLE IF NOT EXISTS contable_ledger (
       id                  BIGSERIAL PRIMARY KEY,
@@ -879,6 +882,7 @@ async function ensurePgContableTable() {
       updated_at          TIMESTAMPTZ DEFAULT now()
     )
   `);
+  pgContableTableEnsured = true;
 }
 
 export async function loadFudoExpensesForMonth(
@@ -949,6 +953,7 @@ export async function syncAndReconcileContableMonth(options: {
   csvRows?: string[][];
   customFudoExpenses?: FudoExpenseForCheck[];
   fudoExpenses?: FudoExpenseForCheck[];
+  skipFudoExpenseRefresh?: boolean;
 }) {
   const target = options.tabName || options.tabOrMonth || options.mesKey || "NOVIEMBRE 26";
   const mesKey = options.mesKey || monthKeyFromContableTab(target);
@@ -1000,6 +1005,7 @@ export async function syncAndReconcileContableMonth(options: {
   // los Gastos de Fudo para ESE mes completo (01..fin de mes) para que el cruce tenga 100% de Fudo
   let fudoSyncWarning: string | undefined;
   if (
+    !options.skipFudoExpenseRefresh &&
     options.fudoExpenses === undefined &&
     options.customFudoExpenses === undefined &&
     !Array.isArray(options.csvRows) &&
@@ -1169,99 +1175,109 @@ export async function syncAndReconcileContableMonth(options: {
     }
   });
 
-  // Persistir también en Neon PostgreSQL si está configurado
+  // Persistir en lote (batch jsonb_to_recordset) en Neon PostgreSQL — 100x más rápido que fila por fila
   if (hasPostgresUrl()) {
     try {
       await ensurePgContableTable();
-      await pgExecute("DELETE FROM contable_ledger WHERE mes_key = $1", [mesKey]);
       const [yr, mo] = mesKey.split("-").map(Number);
       const lastDay = yr && mo ? new Date(Date.UTC(yr, mo, 0)).getUTCDate() : 31;
       const dFrom = `${mesKey}-01`;
       const dTo = `${mesKey}-${String(lastDay).padStart(2, "0")}`;
-      try {
-        await pgExecute(
-          "DELETE FROM external_expenses WHERE name LIKE '[Contable Auto]%' AND expense_date BETWEEN $1::date AND $2::date",
-          [dFrom, dTo]
-        );
-      } catch {
-        // ignore if schema differs
-      }
-      const venueRow = await pgQueryOne<{ id: number }>(
-        "SELECT id FROM venues ORDER BY id ASC LIMIT 1"
-      ).catch(() => undefined);
-      const vid = venueRow?.id || 1;
 
-      for (const it of cross.items) {
-        await pgExecute(
-          `INSERT INTO contable_ledger (
-            hash, hoja_mes, mes_key, fila_origen, fecha, proveedor, proveedor_key,
-            cuenta, tipo, detalle, entrada_d, salida_h, monto_efectivo, saldo,
-            observaciones, estado_pago, origen_clasificado, estado_conciliacion,
-            posicion_actual, fudo_expense_id, diferencia_monto, resuelto,
-            resolucion_accion, resolucion_nota
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
-          ON CONFLICT (hash) DO UPDATE SET
-            estado_conciliacion = EXCLUDED.estado_conciliacion,
-            posicion_actual = EXCLUDED.posicion_actual,
-            monto_efectivo = EXCLUDED.monto_efectivo,
-            resuelto = EXCLUDED.resuelto,
-            resolucion_accion = EXCLUDED.resolucion_accion,
-            resolucion_nota = EXCLUDED.resolucion_nota,
-            updated_at = now()`,
-          [
-            it.hash,
-            it.hoja_mes,
-            it.mes_key,
-            it.fila_origen,
-            it.fecha,
-            it.proveedor,
-            it.proveedor_key,
-            it.cuenta,
-            it.tipo,
-            it.detalle,
-            it.entrada_d,
-            it.salida_h,
-            it.monto_efectivo,
-            it.saldo,
-            it.observaciones,
-            it.estado_pago,
-            it.origen_clasificado,
-            it.estado_conciliacion,
-            it.posicion_actual,
-            it.fudo_expense_id,
-            it.diferencia_monto,
-            it.resuelto,
-            it.resolucion_accion,
-            it.resolucion_nota,
-          ]
-        );
+      await withPg(async (pg) => {
+        await pg.query("DELETE FROM contable_ledger WHERE mes_key = $1", [mesKey]);
+        try {
+          await pg.query(
+            "DELETE FROM external_expenses WHERE name LIKE '[Contable Auto]%' AND expense_date BETWEEN $1::date AND $2::date",
+            [dFrom, dTo]
+          );
+        } catch {
+          // ignore if schema differs
+        }
 
-        if (it.origen_clasificado !== "proveedores_varios" && it.posicion_actual !== "ignorado") {
-          const esFijo = it.posicion_actual === "caja_grande_fijo";
-          const autoName = `[Contable Auto] ${it.proveedor} · ${it.cuenta} (${it.celda_ref})`.slice(0, 80);
-          try {
-            await pgExecute(
-              `INSERT INTO external_expenses (
-                venue_id, kind, name, amount, expense_date, frequency, start_date
-              ) VALUES ($1, $2, $3, $4, $5::date, $6, $5::date)`,
-              [
-                vid,
-                esFijo ? "fijo" : "excepcional",
-                autoName,
-                it.monto_efectivo,
-                it.fecha,
-                esFijo ? "mensual" : null,
-              ]
-            );
-          } catch {
-            // ignore if schema differs
+        if (cross.items.length > 0) {
+          await pg.query(
+            `INSERT INTO contable_ledger (
+               hash, hoja_mes, mes_key, fila_origen, fecha, proveedor, proveedor_key,
+               cuenta, tipo, detalle, entrada_d, salida_h, monto_efectivo, saldo,
+               observaciones, estado_pago, origen_clasificado, estado_conciliacion,
+               posicion_actual, fudo_expense_id, diferencia_monto, resuelto,
+               resolucion_accion, resolucion_nota
+             )
+             SELECT x.hash, x.hoja_mes, x.mes_key, x.fila_origen, x.fecha, x.proveedor, x.proveedor_key,
+                    x.cuenta, x.tipo, x.detalle, x.entrada_d, x.salida_h, x.monto_efectivo, x.saldo,
+                    x.observaciones, x.estado_pago, x.origen_clasificado, x.estado_conciliacion,
+                    x.posicion_actual, x.fudo_expense_id, x.diferencia_monto, x.resuelto,
+                    x.resolucion_accion, x.resolucion_nota
+               FROM jsonb_to_recordset($1::jsonb) AS x(
+                 hash text, hoja_mes text, mes_key text, fila_origen int, fecha text,
+                 proveedor text, proveedor_key text, cuenta text, tipo text, detalle text,
+                 entrada_d numeric, salida_h numeric, monto_efectivo numeric, saldo numeric,
+                 observaciones text, estado_pago text, origen_clasificado text,
+                 estado_conciliacion text, posicion_actual text, fudo_expense_id text,
+                 diferencia_monto numeric, resuelto boolean, resolucion_accion text,
+                 resolucion_nota text
+               )
+             ON CONFLICT (hash) DO UPDATE SET
+               estado_conciliacion = EXCLUDED.estado_conciliacion,
+               posicion_actual = EXCLUDED.posicion_actual,
+               monto_efectivo = EXCLUDED.monto_efectivo,
+               fudo_expense_id = EXCLUDED.fudo_expense_id,
+               diferencia_monto = EXCLUDED.diferencia_monto,
+               resuelto = EXCLUDED.resuelto,
+               resolucion_accion = EXCLUDED.resolucion_accion,
+               resolucion_nota = EXCLUDED.resolucion_nota,
+               updated_at = now()`,
+            [JSON.stringify(cross.items)]
+          );
+
+          const autoExternos = cross.items
+            .filter(
+              (it) =>
+                it.origen_clasificado !== "proveedores_varios" &&
+                it.posicion_actual !== "ignorado" &&
+                it.monto_efectivo > 0 &&
+                it.fecha
+            )
+            .map((it) => {
+              const esFijo = it.posicion_actual === "caja_grande_fijo";
+              return {
+                kind: esFijo ? "fijo" : "excepcional",
+                name: `[Contable Auto] ${it.proveedor} · ${it.cuenta} (${it.celda_ref})`.slice(0, 80),
+                amount: it.monto_efectivo,
+                expense_date: it.fecha,
+                frequency: esFijo ? "mensual" : null,
+              };
+            });
+
+          if (autoExternos.length > 0) {
+            const vRes = await pg
+              .query("SELECT id FROM venues ORDER BY id ASC LIMIT 1")
+              .catch(() => ({ rows: [] as Array<{ id: number }> }));
+            const vid = vRes.rows[0]?.id || 1;
+            try {
+              await pg.query(
+                `INSERT INTO external_expenses (
+                   venue_id, kind, name, amount, expense_date, frequency, start_date
+                 )
+                 SELECT $1, x.kind, x.name, x.amount, x.expense_date::date, x.frequency, x.expense_date::date
+                   FROM jsonb_to_recordset($2::jsonb) AS x(
+                     kind text, name text, amount numeric, expense_date text, frequency text
+                   )`,
+                [vid, JSON.stringify(autoExternos)]
+              );
+            } catch {
+              // ignore if schema differs
+            }
           }
         }
-      }
+      });
     } catch {
       // ignore if PG is offline
     }
   }
+
+  await markDatabaseUpdated("contable_sync");
 
   return {
     ok: true,
@@ -1275,17 +1291,15 @@ export async function syncAndReconcileContableMonth(options: {
 
 /**
  * Obtiene el estado actual del libro contable y discrepancias para un mes dado.
+ * Cuando Neon PostgreSQL está configurado, SIEMPRE lee primero desde Neon (fuente única compartida para todos los usuarios).
  */
 export async function getContableReconciliation(mesKeyOrTab = "NOVIEMBRE 26") {
   const mesKey = monthKeyFromContableTab(mesKeyOrTab);
   const hojaMes = contableTabNameForMonth(mesKey);
 
-  let rows = queryAll<Record<string, unknown>>(
-    "SELECT * FROM contable_ledger WHERE mes_key = ? ORDER BY fecha ASC, fila_origen ASC",
-    [mesKey]
-  );
+  let rows: Array<Record<string, unknown>> = [];
 
-  if (rows.length === 0 && hasPostgresUrl()) {
+  if (hasPostgresUrl()) {
     try {
       await ensurePgContableTable();
       rows = await pgQueryAll<Record<string, unknown>>(
@@ -1295,6 +1309,13 @@ export async function getContableReconciliation(mesKeyOrTab = "NOVIEMBRE 26") {
     } catch {
       rows = [];
     }
+  }
+
+  if (rows.length === 0 && !hasPostgresUrl()) {
+    rows = queryAll<Record<string, unknown>>(
+      "SELECT * FROM contable_ledger WHERE mes_key = ? ORDER BY fecha ASC, fila_origen ASC",
+      [mesKey]
+    );
   }
 
   const items: ContableLedgerItem[] = rows.map((r) => {
@@ -1592,6 +1613,8 @@ export async function resolveContableDiscrepancy(input: {
       // ignore if PG offline
     }
   }
+
+  await markDatabaseUpdated("contable_resolve");
 
   return {
     ok: true,

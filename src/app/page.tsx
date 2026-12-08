@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { HeaderBar } from "@/components/layout/HeaderBar";
 import { AppSidebar } from "@/components/layout/AppSidebar";
 import { PeriodFilterBar } from "@/components/layout/PeriodFilterBar";
@@ -33,6 +33,30 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const dashAbortRef = useRef<AbortController | null>(null);
+
+  const fetchAuxData = useCallback(async (includeVersion = false) => {
+    try {
+      const reqs: Promise<Response>[] = [
+        fetch("/api/alerts", { cache: "no-store" }),
+        fetch("/api/entries", { cache: "no-store" }),
+      ];
+      if (includeVersion) {
+        reqs.push(fetch("/api/version", { cache: "no-store" }));
+      }
+      const responses = await Promise.all(reqs);
+      const alertsJson = await responses[0].json();
+      const entJson = await responses[1].json();
+      if (alertsJson.ok) setLocalAlerts(alertsJson.alertas || []);
+      if (entJson.ok) setPendingCount((entJson.pendientes || []).length);
+      if (includeVersion && responses[2]) {
+        const verJson = await responses[2].json();
+        if (verJson.ok) setVersionInfo(verJson);
+      }
+    } catch {
+      // non-fatal aux refresh
+    }
+  }, []);
 
   const fetchAllData = useCallback(
     async (opts?: {
@@ -40,7 +64,14 @@ export default function HomePage() {
       customDesde?: string;
       customHasta?: string;
       customCanal?: string;
+      refreshAux?: boolean;
     }) => {
+      if (dashAbortRef.current) {
+        dashAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      dashAbortRef.current = controller;
+
       setLoading(true);
       try {
         const p = opts?.customPreset !== undefined ? opts.customPreset : preset;
@@ -54,41 +85,35 @@ export default function HomePage() {
         if (!p && d2) qs.set("hasta", d2);
         if (ch) qs.set("canal", ch);
 
-        const [dashRes, alertsRes, entRes, verRes] = await Promise.all([
-          fetch(`/api/dashboard?${qs.toString()}`, { cache: "no-store" }),
-          fetch("/api/alerts", { cache: "no-store" }),
-          fetch("/api/entries", { cache: "no-store" }),
-          fetch("/api/version", { cache: "no-store" }),
-        ]);
-
+        const dashRes = await fetch(`/api/dashboard?${qs.toString()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         const dashJson = await dashRes.json();
-        const alertsJson = await alertsRes.json();
-        const entJson = await entRes.json();
-        const verJson = await verRes.json();
 
         if (dashJson.ok) {
           setDashboardData(dashJson);
           if (dashJson.periodo?.desde) setDesde(dashJson.periodo.desde);
           if (dashJson.periodo?.hasta) setHasta(dashJson.periodo.hasta);
         }
-        if (alertsJson.ok) {
-          setLocalAlerts(alertsJson.alertas || []);
+
+        if (opts?.refreshAux) {
+          void fetchAuxData(false);
         }
-        if (entJson.ok) {
-          setPendingCount((entJson.pendientes || []).length);
-        }
-        if (verJson.ok) {
-          setVersionInfo(verJson);
-        }
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
       } finally {
-        setLoading(false);
+        if (dashAbortRef.current === controller) {
+          setLoading(false);
+        }
       }
     },
-    [preset, desde, hasta, canal]
+    [preset, desde, hasta, canal, fetchAuxData]
   );
 
   useEffect(() => {
     fetchAllData();
+    void fetchAuxData(true);
   }, []);
 
   function handleToggleDark() {
@@ -143,7 +168,7 @@ export default function HomePage() {
         setBannerMsg(
           "Sincronización completada con éxito (Google Sheets + Fudo)."
         );
-        await fetchAllData();
+        await fetchAllData({ refreshAux: true });
       } else {
         setBannerMsg(`Error al sincronizar: ${json.error}`);
       }
@@ -187,7 +212,7 @@ export default function HomePage() {
         setBannerMsg(
           `Fudo sincronizado: ${count} ventas (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${pgErrTxt}.`
         );
-        await fetchAllData();
+        await fetchAllData({ refreshAux: true });
       } else {
         setBannerMsg(
           json.fudo?.message || json.error || "No se pudo sincronizar Fudo."

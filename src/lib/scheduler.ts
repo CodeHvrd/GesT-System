@@ -13,6 +13,7 @@ import {
   syncAndReconcileContableMonth,
   contableTabNameForMonth,
 } from "./sheets/contable";
+import { markDatabaseUpdated } from "./cache";
 
 /**
  * Horarios programados por defecto en Hora Argentina (ART = UTC-3):
@@ -151,8 +152,21 @@ export async function runFullFudoAndContableSync(options?: {
     });
 
     let fudoRes: Awaited<ReturnType<typeof fetchSales>> | null = null;
-    try {
-      fudoRes = await fetchSales(client, fromIso, todayIso);
+    let expData: Awaited<
+      ReturnType<typeof fetchFudoExpensesAndCashMovements>
+    > | undefined;
+
+    const [salesOutcome, expOutcome] = await Promise.all([
+      fetchSales(client, fromIso, todayIso)
+        .then((data) => ({ ok: true as const, data }))
+        .catch((err) => ({ ok: false as const, error: (err as Error).message })),
+      fetchFudoExpensesAndCashMovements(client, fromIso, todayIso)
+        .then((data) => ({ ok: true as const, data }))
+        .catch((err) => ({ ok: false as const, error: (err as Error).message })),
+    ]);
+
+    if (salesOutcome.ok) {
+      fudoRes = salesOutcome.data;
       if (fudoRes.lines.length > 0) {
         replaceSalesWeeks(fudoRes.lines);
       }
@@ -161,28 +175,21 @@ export async function runFullFudoAndContableSync(options?: {
         sales_saved: fudoRes.lines.length,
         stats: fudoRes.stats,
       };
-    } catch (err) {
-      results.fudo_sales = { ok: false, error: (err as Error).message };
+    } else {
+      results.fudo_sales = { ok: false, error: salesOutcome.error };
     }
 
-    let expData: Awaited<
-      ReturnType<typeof fetchFudoExpensesAndCashMovements>
-    > | undefined;
-    try {
-      expData = await fetchFudoExpensesAndCashMovements(
-        client,
-        fromIso,
-        todayIso
-      );
+    if (expOutcome.ok) {
+      expData = expOutcome.data;
       const savedExp = saveFudoExpensesAndCashToLocalDb(expData);
       results.fudo_expenses_and_cash = {
         ok: true,
         ...savedExp,
       };
-    } catch (err) {
+    } else {
       results.fudo_expenses_and_cash = {
         ok: false,
-        error: (err as Error).message,
+        error: expOutcome.error,
       };
     }
 
@@ -209,7 +216,10 @@ export async function runFullFudoAndContableSync(options?: {
   }
 
   try {
-    const reconciliation = await syncAndReconcileContableMonth({ mesKey });
+    const reconciliation = await syncAndReconcileContableMonth({
+      mesKey,
+      skipFudoExpenseRefresh: true,
+    });
     results.contable_reconciliation = {
       ok: reconciliation.ok,
       hoja_mes: reconciliation.hoja_mes,
@@ -237,6 +247,7 @@ export async function runFullFudoAndContableSync(options?: {
     patch.last_scheduled_sync_slot = options.slotKey;
   }
   saveConfig(patch);
+  await markDatabaseUpdated("scheduled_sync");
 
   return results;
 }

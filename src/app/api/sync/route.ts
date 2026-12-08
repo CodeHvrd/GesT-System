@@ -18,6 +18,7 @@ import {
   runFullFudoAndContableSync,
 } from "@/lib/scheduler";
 import { hydrateLocalFromPostgres } from "@/lib/db/pg-sync";
+import { markDatabaseUpdated } from "@/lib/cache";
 
 export async function GET(request: Request) {
   try {
@@ -124,29 +125,33 @@ export async function POST(request: Request) {
           authUrl: creds.authUrl,
           apiUrl: creds.apiUrl,
         });
-        const fudoRes = await fetchSales(client, dFrom, dTo);
-        if (fudoRes.lines.length > 0) {
-          replaceSalesWeeks(fudoRes.lines);
-        }
-
+        // Ejecutar descarga de ventas+catálogo Y gastos+cajas de Fudo EN PARALELO
         let expData:
           | Awaited<ReturnType<typeof fetchFudoExpensesAndCashMovements>>
           | undefined;
         let expensesInfo: Record<string, unknown> = {};
-        try {
-          expData = await fetchFudoExpensesAndCashMovements(
-            client,
-            expFrom,
-            dTo
-          );
+
+        const [fudoRes, expResult] = await Promise.all([
+          fetchSales(client, dFrom, dTo),
+          fetchFudoExpensesAndCashMovements(client, expFrom, dTo)
+            .then((data) => ({ ok: true as const, data }))
+            .catch((err) => ({ ok: false as const, error: (err as Error).message })),
+        ]);
+
+        if (fudoRes.lines.length > 0) {
+          replaceSalesWeeks(fudoRes.lines);
+        }
+
+        if (expResult.ok) {
+          expData = expResult.data;
           const saved = saveFudoExpensesAndCashToLocalDb(expData);
           expensesInfo = {
             ...saved,
             expenses_range: `${expFrom}..${dTo}`,
             ...(expData.error ? { expenses_warning: expData.error } : {}),
           };
-        } catch (expErr) {
-          expensesInfo = { warning: (expErr as Error).message };
+        } else {
+          expensesInfo = { warning: expResult.error };
         }
 
         let pgInfo: Record<string, unknown> = {};
@@ -174,11 +179,10 @@ export async function POST(request: Request) {
         const nowIso = new Date().toISOString();
         setSetting("last_sync", nowIso);
         saveConfig({ last_sync_at: nowIso, last_sync_status: "ok" });
-        try {
-          await hydrateLocalFromPostgres(true);
-        } catch {
-          // non-blocking cache refresh
-        }
+        // Invalidar caché global en Neon para que TODOS los usuarios futuros lean la nueva versión
+        await markDatabaseUpdated("fudo_sync");
+        // Refrescar caché local SQLite en segundo plano sin bloquear la respuesta HTTP
+        void hydrateLocalFromPostgres(true).catch(() => {});
 
         results.fudo = {
           ok: true,
@@ -209,7 +213,10 @@ export async function POST(request: Request) {
       mode === "fudo"
     ) {
       try {
-        const contableRes = await syncAndReconcileContableMonth({ mesKey });
+        const contableRes = await syncAndReconcileContableMonth({
+          mesKey,
+          skipFudoExpenseRefresh: mode === "all" || mode === "fudo",
+        });
         results.contable = {
           ok: true,
           hoja_mes: contableRes.hoja_mes,

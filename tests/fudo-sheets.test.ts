@@ -139,11 +139,30 @@ describe("Google Sheets CSV & Fudo Sync Logic", () => {
     expect(dbSave.weeks).toContain("2026-04-S2");
   });
 
-  it("computes Fudo catalog CMV from componentsCost, sub-recipe calculatedCost, and combo productProportions", async () => {
-    const mockGet = async (endpoint: string) => {
+  it("computes Fudo catalog CMV from componentsCost, sub-recipe calculatedCost, and combo productProportions with strict OpenAPI fields", async () => {
+    const mockGet = async (endpoint: string, params?: Record<string, unknown>) => {
+      if (endpoint === "/products" && params) {
+        // Validar contrato estricto de Fudo OpenAPI: fields[product] NO acepta productCategory
+        // y fields[productCategory] NO existe (additionalProperties: false)
+        expect(params["fields[productCategory]"]).toBeUndefined();
+        const fp = String(params["fields[product]"] || "");
+        if (fp) {
+          expect(fp.split(",")).not.toContain("productCategory");
+          expect(fp.split(",")).toContain("componentsCost");
+        }
+      }
       if (endpoint === "/product-categories") {
         return {
-          data: [{ id: "10", type: "ProductCategory", attributes: { name: "Hamburguesas" } }],
+          data: [
+            {
+              id: "10",
+              type: "ProductCategory",
+              attributes: { name: "Hamburguesas" },
+              relationships: {
+                products: { data: [{ id: "P1" }, { id: "P2" }, { id: "P3" }] },
+              },
+            },
+          ],
           included: [],
         };
       }
@@ -216,7 +235,11 @@ describe("Google Sheets CSV & Fudo Sync Logic", () => {
       paginate: mockGet,
     } as unknown as FudoClient;
 
-    const { products: catalog } = await fetchProductCatalog(mockClient);
+    const { products: catalog, stats: catStats } = await fetchProductCatalog(mockClient);
+    expect(catStats.tier).toBe("full");
+    expect(catStats.from_components_cost).toBe(1);
+    expect(catStats.with_cost).toBe(3);
+    expect(catalog["P1"].categoryName).toBe("Hamburguesas");
     expect(catalog["P1"].cost).toBe(2850);
     expect(catalog["P2"].cost).toBe(1600); // 1200 (calculatedCost) + 400
     expect(catalog["P3"].cost).toBe(3200); // 2 * 1600 combo

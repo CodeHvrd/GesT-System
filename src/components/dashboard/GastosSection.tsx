@@ -13,10 +13,14 @@ import {
   Edit3,
   ExternalLink,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
+  Building2,
+  Wallet,
 } from "lucide-react";
 import { CargaGastosSection } from "@/components/admin/CargaGastosSection";
 import { DatosSection } from "@/components/admin/DatosSection";
+import { BalanceMensualPanel } from "@/components/dashboard/BalanceMensualPanel";
 import {
   Card,
   CardContent,
@@ -114,6 +118,12 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
   const [showQuickLoad, setShowQuickLoad] = useState(false);
   const [showMovementsAccordion, setShowMovementsAccordion] = useState(false);
   const [showQualityAccordion, setShowQualityAccordion] = useState(false);
+  const [gastosTab, setGastosTab] = useState<
+    "proveedores" | "balance" | "cajas"
+  >("proveedores");
+  const [expandedProvCruce, setExpandedProvCruce] = useState<
+    Record<string, boolean>
+  >({});
 
   const activeContable = contableData || initialContable;
   const contableTotales = activeContable?.totales || {};
@@ -122,6 +132,8 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
     activeContable?.discrepancias_pendientes || [];
   const fudoSinContable: Array<any> =
     activeContable?.fudo_sin_contable || [];
+  const proveedoresCruce: Array<any> =
+    activeContable?.proveedores_resumen || [];
   const totalRevisionCount =
     discrepanciasPendientes.length + fudoSinContable.length;
 
@@ -292,9 +304,54 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
   });
 
   return (
-    <div className="space-y-6">
-      {/* 4 Bloques Principales según Regla de Negocio */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div className="space-y-5">
+      {/* Navegación clara por fuente de gasto */}
+      <div className="flex flex-wrap items-center gap-2 border-b pb-3">
+        <Button
+          type="button"
+          size="sm"
+          variant={gastosTab === "proveedores" ? "default" : "outline"}
+          className="text-xs gap-1.5"
+          onClick={() => setGastosTab("proveedores")}
+        >
+          <Building2 className="h-3.5 w-3.5" />
+          Proveedores (Contable vs Fudo)
+          {totalRevisionCount > 0 && (
+            <Badge variant="warning" className="ml-1 text-[10px]">
+              {totalRevisionCount}
+            </Badge>
+          )}
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={gastosTab === "balance" ? "default" : "outline"}
+          className="text-xs gap-1.5"
+          onClick={() => setGastosTab("balance")}
+        >
+          <FileSpreadsheet className="h-3.5 w-3.5" />
+          Balance Mensual (Sueldos, Fijos y Extras)
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={gastosTab === "cajas" ? "default" : "outline"}
+          className="text-xs gap-1.5"
+          onClick={() => setGastosTab("cajas")}
+        >
+          <Wallet className="h-3.5 w-3.5" />
+          Cajas y Gastos Manuales
+        </Button>
+      </div>
+
+      {/* PESTAÑA 2: BALANCE MENSUAL (Sueldos fila total, Fijos/Extras por categoría, Movimientos) */}
+      {gastosTab === "balance" && (
+        <BalanceMensualPanel defaultMesKey={activeContable?.mes_key} />
+      )}
+
+      {/* PESTAÑA 1 y 3: KPIs compactos */}
+      {gastosTab !== "balance" && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>Gastos Fudo (Materia Prima / Recetas)</CardDescription>
@@ -378,8 +435,179 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
           </CardContent>
         </Card>
       </div>
+      )}
 
-      {/* Acordeón 1: Centro de Carga de Gastos y Cajas (cerrado por defecto) */}
+      {/* PESTAÑA 1: Separación por Proveedores (Cuenta Contable vs Fudo y Disidencias) */}
+      {gastosTab === "proveedores" && proveedoresCruce.length > 0 && (
+        <Card className="border-primary/20">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base font-semibold flex items-center gap-2">
+              <Building2 className="h-4 w-4 text-primary" />
+              Gastos por Proveedor — Cuenta Contable vs Fudo ({proveedoresCruce.length})
+            </CardTitle>
+            <CardDescription className="text-xs">
+              Hacé clic en un proveedor para ver sus comprobantes en la Planilla Contable (con link directo a la celda) vs Fudo y detectar disidencias.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="rounded-md border overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-8"></TableHead>
+                    <TableHead>Proveedor</TableHead>
+                    <TableHead className="text-right">Contable (Sheets)</TableHead>
+                    <TableHead className="text-right">Fudo</TableHead>
+                    <TableHead className="text-right">Diferencia</TableHead>
+                    <TableHead className="text-center">Estado / Disidencias</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {proveedoresCruce.map((p: any) => {
+                    const isOpen = !!expandedProvCruce[p.proveedor_key];
+                    return (
+                      <React.Fragment key={p.proveedor_key}>
+                        <TableRow
+                          className="cursor-pointer hover:bg-muted/50"
+                          onClick={() =>
+                            setExpandedProvCruce((prev) => ({
+                              ...prev,
+                              [p.proveedor_key]: !prev[p.proveedor_key],
+                            }))
+                          }
+                        >
+                          <TableCell className="text-center p-2">
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground mx-auto" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground mx-auto" />
+                            )}
+                          </TableCell>
+                          <TableCell className="font-semibold text-xs">
+                            {p.proveedor}
+                          </TableCell>
+                          <TableCell className="text-right text-xs">
+                            {money(p.contable_total)}{" "}
+                            <span className="text-[10px] text-muted-foreground">
+                              ({p.contable_count})
+                            </span>
+                          </TableCell>
+                          <TableCell className="text-right text-xs">
+                            {money(p.fudo_total)}{" "}
+                            <span className="text-[10px] text-muted-foreground">
+                              ({p.fudo_count})
+                            </span>
+                          </TableCell>
+                          <TableCell
+                            className={`text-right text-xs font-bold ${
+                              Math.abs(p.diferencia) > 200
+                                ? "text-amber-600 dark:text-amber-400"
+                                : "text-emerald-600 dark:text-emerald-400"
+                            }`}
+                          >
+                            {money(p.diferencia)}
+                          </TableCell>
+                          <TableCell className="text-center">
+                            {p.estado === "ok" ? (
+                              <Badge variant="success" className="text-[10px]">
+                                Conciliado
+                              </Badge>
+                            ) : p.estado === "faltante_en_fudo" ? (
+                              <Badge variant="destructive" className="text-[10px]">
+                                Falta en Fudo ({p.disidencias_count})
+                              </Badge>
+                            ) : p.estado === "faltante_en_contable" ? (
+                              <Badge variant="warning" className="text-[10px]">
+                                Falta en Sheets ({p.disidencias_count})
+                              </Badge>
+                            ) : (
+                              <Badge variant="warning" className="text-[10px]">
+                                Disidencia ({p.disidencias_count})
+                              </Badge>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                        {isOpen && (
+                          <TableRow className="bg-muted/25 hover:bg-muted/25">
+                            <TableCell colSpan={6} className="p-3 pl-8">
+                              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
+                                <div className="rounded border bg-background p-2.5 space-y-1.5">
+                                  <div className="font-semibold text-muted-foreground">
+                                    Cuenta Contable ({p.items_contable.length})
+                                  </div>
+                                  {p.items_contable.length === 0 ? (
+                                    <div className="text-muted-foreground">Sin registros en Sheets</div>
+                                  ) : (
+                                    p.items_contable.map((ci: any) => (
+                                      <div
+                                        key={ci.hash}
+                                        className="flex items-center justify-between gap-2 border-t pt-1"
+                                      >
+                                        <div className="min-w-0">
+                                          <span className="text-muted-foreground mr-1.5">
+                                            {ci.fecha}
+                                          </span>
+                                          <span className="truncate">{ci.detalle || ci.cuenta}</span>
+                                          <a
+                                            href={ci.sheet_cell_url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="ml-1.5 inline-flex items-center gap-0.5 text-[10px] text-primary hover:underline"
+                                          >
+                                            {ci.celda_ref}
+                                            <ExternalLink className="h-2.5 w-2.5" />
+                                          </a>
+                                        </div>
+                                        <span className="font-semibold shrink-0">
+                                          {money(ci.monto_efectivo)}
+                                        </span>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                                <div className="rounded border bg-background p-2.5 space-y-1.5">
+                                  <div className="font-semibold text-muted-foreground">
+                                    Gastos Fudo ({p.items_fudo.length})
+                                  </div>
+                                  {p.items_fudo.length === 0 ? (
+                                    <div className="text-muted-foreground">Sin registros en Fudo</div>
+                                  ) : (
+                                    p.items_fudo.map((fi: any) => (
+                                      <div
+                                        key={fi.id}
+                                        className="flex items-center justify-between gap-2 border-t pt-1"
+                                      >
+                                        <div className="min-w-0">
+                                          <span className="text-muted-foreground mr-1.5">
+                                            {fi.fecha}
+                                          </span>
+                                          <span className="truncate">
+                                            {fi.descripcion || fi.categoria}
+                                          </span>
+                                        </div>
+                                        <span className="font-semibold shrink-0">
+                                          {money(fi.monto)}
+                                        </span>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* PESTAÑA 3: Centro de Carga de Gastos y Cajas */}
+      {gastosTab === "cajas" && (
       <Card className="border-primary/25">
         <button
           type="button"
@@ -412,8 +640,10 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
           </CardContent>
         )}
       </Card>
+      )}
 
       {/* Herramienta de Auditoría y Testeo: Planilla Contable ("NOVIEMBRE 26" / "DICIEMBRE 26") vs Fudo */}
+      {gastosTab === "proveedores" && (
       <Card className="border-primary/25">
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -786,7 +1016,11 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
           </Table>
         </CardContent>
       </Card>
+      )}
 
+      {/* PESTAÑA 3: Movimientos Detallados, Cajas y Calidad */}
+      {gastosTab === "cajas" && (
+      <>
       {/* Acordeón 2: Movimientos Detallados, Cajas y Totales por Proveedor */}
       <Card>
         <button
@@ -1108,6 +1342,8 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
           </CardContent>
         )}
       </Card>
+      </>
+      )}
     </div>
   );
 }

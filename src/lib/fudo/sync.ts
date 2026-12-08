@@ -182,17 +182,41 @@ export function indexIncluded(
 export async function fetchProductCatalog(client: FudoClient): Promise<{
   products: Record<string, CatalogProduct>;
   categories: Record<string, string>;
+  stats: {
+    total: number;
+    with_cost: number;
+    from_components_cost: number;
+    from_recipe: number;
+    zero_cost: number;
+    tier: string;
+  };
 }> {
   const categories: Record<string, string> = {};
+  const productToCatId: Record<string, string> = {};
   const products: Record<string, CatalogProduct> = {};
   const ingredientsCostMap: Record<string, { cost: number; shrinkage: number }> = {};
 
   try {
-    const catResp = await client.get("/product-categories", {
-      "page[size]": 500,
-    });
+    let catResp: JsonApiResponse;
+    try {
+      catResp = await client.get("/product-categories", {
+        "page[size]": 500,
+        include: "products",
+      });
+    } catch {
+      catResp = await client.get("/product-categories", {
+        "page[size]": 500,
+      });
+    }
     for (const c of catResp.data || []) {
-      categories[String(c.id)] = String(c.attributes?.name || "Sin categoría");
+      const cid = String(c.id);
+      categories[cid] = String(c.attributes?.name || "Sin categoría");
+      const pRefs = c.relationships?.products?.data;
+      if (Array.isArray(pRefs)) {
+        for (const pr of pRefs) {
+          if (pr?.id) productToCatId[String(pr.id)] = cid;
+        }
+      }
     }
   } catch {
     // optional
@@ -210,16 +234,24 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
           "fields[ingredient]": "name,cost,calculatedCost,lotsCost,shrinkage,unit",
         });
       } catch {
-        ingResp = await client.get("/ingredients", {
-          "page[size]": 500,
-          "page[number]": ingPage,
-        });
+        try {
+          ingResp = await client.get("/ingredients", {
+            "page[size]": 500,
+            "page[number]": ingPage,
+            "fields[ingredient]": "name,cost,calculatedCost,shrinkage,unit",
+          });
+        } catch {
+          ingResp = await client.get("/ingredients", {
+            "page[size]": 500,
+            "page[number]": ingPage,
+          });
+        }
       }
       const ingRows = ingResp.data || [];
       for (const ing of ingRows) {
         const ia = ing.attributes || {};
-        const calcCost = Number(ia.calculatedCost ?? 0);
-        const lotsCost = Number(ia.lotsCost ?? 0);
+        const calcCost = Number(ia.calculatedCost ?? ia.calculated_cost ?? 0);
+        const lotsCost = Number(ia.lotsCost ?? ia.lots_cost ?? 0);
         const directCost = Number(ia.cost ?? 0);
         const effCost =
           calcCost > 0 ? calcCost : lotsCost > 0 ? lotsCost : directCost > 0 ? directCost : 0;
@@ -235,19 +267,22 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
     // optional si la cuenta no tiene permiso /ingredients
   }
 
-  // 2. Traer todos los productos incluyendo componentsCost, lotsCost, proportions.ingredient y productProportions (combos)
+  // 2. Traer todos los productos cumpliendo ESTRICTAMENTE el esquema OpenAPI de Fudo
+  //    (Nota: en Fudo OpenAPI `fields` tiene additionalProperties:false y NO acepta `productCategory`)
   const rawProductEntries: Array<{
     id: string;
     name: string;
     categoryId: string;
     categoryName: string;
     price: number;
+    componentsCost: number;
     directOrComponentsCost: number;
     recipeCost: number;
     hasRecipe: boolean;
     bundledRefs: Array<{ bundledProductId: string; amount: number }>;
   }> = [];
 
+  let usedTier = "full";
   let page = 1;
   while (page <= 15) {
     let data: JsonApiResponse;
@@ -257,19 +292,30 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
         "page[number]": page,
         include: "proportions.ingredient,productProportions,productCategory",
         "fields[product]":
-          "name,cost,componentsCost,lotsCost,price,active,proportions,productProportions,productCategory",
+          "name,cost,componentsCost,lotsCost,price,active,proportions,productProportions",
         "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
         "fields[productProportion]": "amount,bundledProduct,product",
         "fields[ingredient]": "name,cost,calculatedCost,unit",
-        "fields[productCategory]": "name",
       });
     } catch {
-      // Fallback para cuentas que restrinjan algún campo en fields[...]
-      data = await client.get("/products", {
-        "page[size]": 500,
-        "page[number]": page,
-        include: "proportions.ingredient,productCategory",
-      });
+      try {
+        usedTier = "components_minimal";
+        data = await client.get("/products", {
+          "page[size]": 500,
+          "page[number]": page,
+          include: "proportions.ingredient,productCategory",
+          "fields[product]": "name,cost,componentsCost,price,active,proportions",
+          "fields[proportion]": "amount,appliedShrinkage,shrinkage,ingredient,product",
+          "fields[ingredient]": "name,cost,calculatedCost,unit",
+        });
+      } catch {
+        usedTier = "fallback_basic";
+        data = await client.get("/products", {
+          "page[size]": 500,
+          "page[number]": page,
+          include: "proportions.ingredient,productCategory",
+        });
+      }
     }
 
     const rows = data.data || [];
@@ -278,8 +324,8 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
     for (const p of rows) {
       const a = p.attributes || {};
       // En Fudo, componentsCost es el costo exacto calculado de la receta/combo que muestra el panel de Fudo
-      const componentsCost = Number(a.componentsCost ?? 0);
-      const lotsCost = Number(a.lotsCost ?? 0);
+      const componentsCost = Number(a.componentsCost ?? a.components_cost ?? 0);
+      const lotsCost = Number(a.lotsCost ?? a.lots_cost ?? 0);
       const directCost = Number(a.cost ?? 0);
 
       let recipeCost = 0;
@@ -300,7 +346,7 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
           const ia = ing?.attributes || {};
           const mapIng = ingId ? ingredientsCostMap[ingId] : undefined;
 
-          const ingCalc = Number(ia.calculatedCost ?? 0);
+          const ingCalc = Number(ia.calculatedCost ?? ia.calculated_cost ?? 0);
           const ingDirect = Number(ia.cost ?? 0);
           const ingUnitCost =
             ingCalc > 0
@@ -343,7 +389,9 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
 
       const catRef = p.relationships?.productCategory?.data;
       const catId =
-        catRef && !Array.isArray(catRef) ? String(catRef.id) : "";
+        (catRef && !Array.isArray(catRef) ? String(catRef.id) : "") ||
+        productToCatId[String(p.id)] ||
+        "";
       const catName =
         categories[catId] ||
         String(
@@ -366,6 +414,7 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
         categoryId: catId,
         categoryName: catName.trim() || "Sin categoría",
         price: Number(a.price || 0),
+        componentsCost: round(componentsCost, 4),
         directOrComponentsCost: round(directOrComponentsCost, 4),
         recipeCost: round(recipeCost, 4),
         hasRecipe: hasRecipe || componentsCost > 0 || directCost > 0 || lotsCost > 0,
@@ -378,6 +427,8 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
   }
 
   // 3. Primera pasada: poblar costos base (componentsCost / direct / recipe)
+  let fromComponentsCost = 0;
+  let fromRecipe = 0;
   for (const entry of rawProductEntries) {
     const baseCost =
       entry.directOrComponentsCost > 0
@@ -385,6 +436,8 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
         : entry.recipeCost > 0
         ? entry.recipeCost
         : 0;
+    if (entry.componentsCost > 0) fromComponentsCost += 1;
+    else if (entry.directOrComponentsCost === 0 && entry.recipeCost > 0) fromRecipe += 1;
     products[entry.id] = {
       id: entry.id,
       name: entry.name,
@@ -409,10 +462,24 @@ export async function fetchProductCatalog(client: FudoClient): Promise<{
     if (comboCost > 0) {
       products[entry.id].cost = round(comboCost, 4);
       products[entry.id].hasRecipe = true;
+      fromRecipe += 1;
     }
   }
 
-  return { products, categories };
+  const allProdVals = Object.values(products);
+  const withCost = allProdVals.filter((p) => p.cost > 0).length;
+  return {
+    products,
+    categories,
+    stats: {
+      total: allProdVals.length,
+      with_cost: withCost,
+      from_components_cost: fromComponentsCost,
+      from_recipe: fromRecipe,
+      zero_cost: allProdVals.length - withCost,
+      tier: usedTier,
+    },
+  };
 }
 
 function isClosePrice(a: number, b: number, tol = 0.02): boolean {
@@ -862,6 +929,7 @@ export async function fetchSales(
   return {
     ...built,
     catalog: catalogData.products,
+    catalogStats: catalogData.stats,
   };
 }
 
@@ -1214,10 +1282,11 @@ export async function syncFudoToPostgres(params: {
   ok: boolean;
   sales_written: number;
   expenses_written: number;
+  backfilled_items?: number;
   run_id?: number;
 }> {
   if (!hasPostgresUrl()) {
-    return { ok: false, sales_written: 0, expenses_written: 0 };
+    return { ok: false, sales_written: 0, expenses_written: 0, backfilled_items: 0 };
   }
 
   return withPg(async (pg) => {
@@ -1251,12 +1320,19 @@ export async function syncFudoToPostgres(params: {
       const categoriesSet = new Set<string>();
       const productsMap = new Map<
         string,
-        { name: string; category: string; cost: number | null; price: number | null }
+        {
+          fudo_id: string | null;
+          name: string;
+          category: string;
+          cost: number | null;
+          price: number | null;
+        }
       >();
 
       for (const p of Object.values(params.catalog || {})) {
         if (p.categoryName) categoriesSet.add(p.categoryName);
         productsMap.set(p.name, {
+          fudo_id: p.id || null,
           name: p.name,
           category: p.categoryName || "Sin categoría",
           cost: p.cost > 0 ? p.cost : null,
@@ -1269,6 +1345,7 @@ export async function syncFudoToPostgres(params: {
           categoriesSet.add(it.category || "Sin categoría");
           if (!productsMap.has(it.product)) {
             productsMap.set(it.product, {
+              fudo_id: null,
               name: it.product,
               category: it.category || "Sin categoría",
               cost: it.unit_cost,
@@ -1296,21 +1373,37 @@ export async function syncFudoToPostgres(params: {
       }
 
       const prodIdMap = new Map<string, number>();
+      let backfilledItems = 0;
       if (productsMap.size > 0) {
+        // Garantizar que product_cost_overrides exista antes del backfill
+        await pg.query(
+          `CREATE TABLE IF NOT EXISTS product_cost_overrides (
+             venue_id   BIGINT NOT NULL,
+             product_id BIGINT NOT NULL,
+             cost       NUMERIC(12,4) NOT NULL,
+             source     TEXT NOT NULL DEFAULT 'sheet',
+             note       TEXT,
+             updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+             PRIMARY KEY (venue_id, product_id)
+           )`
+        );
+
         const prodPayload = Array.from(productsMap.values()).map((p) => ({
+          fudo_id: p.fudo_id,
           name: p.name,
           category_id: catIdMap.get(p.category) || null,
           cost: p.cost,
           price: p.price,
         }));
         const pRows = await pg.query(
-          `INSERT INTO products (venue_id, name, category_id, cost, price)
-           SELECT $1, x.name, x.category_id, x.cost, x.price
+          `INSERT INTO products (venue_id, fudo_id, name, category_id, cost, price)
+           SELECT $1, x.fudo_id, x.name, x.category_id, x.cost, x.price
              FROM jsonb_to_recordset($2::jsonb) AS x(
-               name text, category_id bigint, cost numeric, price numeric
+               fudo_id text, name text, category_id bigint, cost numeric, price numeric
              )
            ON CONFLICT (venue_id, name) DO UPDATE
-             SET category_id = COALESCE(EXCLUDED.category_id, products.category_id),
+             SET fudo_id = COALESCE(EXCLUDED.fudo_id, products.fudo_id),
+                 category_id = COALESCE(EXCLUDED.category_id, products.category_id),
                  cost = CASE
                    WHEN EXCLUDED.cost IS NOT NULL AND EXCLUDED.cost > 0 THEN EXCLUDED.cost
                    ELSE products.cost
@@ -1324,9 +1417,31 @@ export async function syncFudoToPostgres(params: {
           prodIdMap.set(String(r.name), Number(r.id));
         }
 
+        // Propagar costos también a productos históricos con distinta capitalización o espacios
+        const costedOnly = prodPayload.filter((p) => p.cost && p.cost > 0);
+        if (costedOnly.length > 0) {
+          await pg.query(
+            `UPDATE products p
+                SET cost = x.cost,
+                    fudo_id = COALESCE(p.fudo_id, x.fudo_id),
+                    updated_at = now()
+               FROM jsonb_to_recordset($2::jsonb) AS x(
+                 fudo_id text, name text, cost numeric
+               )
+              WHERE p.venue_id = $1
+                AND x.cost > 0
+                AND (
+                  (p.fudo_id IS NOT NULL AND x.fudo_id IS NOT NULL AND p.fudo_id = x.fudo_id)
+                  OR LOWER(TRIM(p.name)) = LOWER(TRIM(x.name))
+                )
+                AND (COALESCE(p.cost, 0) = 0 OR p.cost <> x.cost)`,
+            [venueId, JSON.stringify(costedOnly)]
+          );
+        }
+
         // Backfill automático de costos históricos en sale_items (ej. Octubre, Noviembre, etc.)
         // cuando el producto ahora tiene costo real de receta/componentsCost en Fudo
-        await pg.query(
+        const bfRes = await pg.query(
           `UPDATE sale_items si
               SET unit_cost = COALESCE(NULLIF(p.cost, 0), pco.cost),
                   line_cost = ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost) * si.quantity)::numeric, 2)
@@ -1342,6 +1457,7 @@ export async function syncFudoToPostgres(params: {
               )`,
           [venueId]
         );
+        backfilledItems = bfRes.rowCount || 0;
       }
 
       let salesWritten = 0;
@@ -1633,6 +1749,7 @@ export async function syncFudoToPostgres(params: {
         ok: true,
         sales_written: salesWritten,
         expenses_written: expensesWritten,
+        backfilled_items: backfilledItems,
         run_id: runId,
       };
     } catch (err) {

@@ -268,12 +268,28 @@ export function EnlacesConfigSection({
               </div>
 
               <div className="space-y-1">
-                <label className="text-xs font-medium">Google Sheet ID o URL</label>
+                <label className="text-xs font-medium">
+                  URL Cuenta Contable de Proveedores
+                </label>
                 <Input
-                  value={config.sheet_id || ""}
+                  value={config.sheet_contable_url || ""}
                   onChange={(e) =>
-                    setConfig({ ...config, sheet_id: e.target.value })
+                    setConfig({ ...config, sheet_contable_url: e.target.value })
                   }
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium">
+                  URL Balance Mensual (Sueldos, Fijos y Extras)
+                </label>
+                <Input
+                  value={config.sheet_balance_url || ""}
+                  onChange={(e) =>
+                    setConfig({ ...config, sheet_balance_url: e.target.value })
+                  }
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
                 />
               </div>
 

@@ -414,6 +414,106 @@ export function parseContableRows(
  * - Si NO está en Fudo: se marca `faltante_en_fudo` (o `discrepancia_monto`), se notifica
  *   para revisión y se posiciona como `gasto_externo`.
  */
+export interface ProveedorCruceResumen {
+  proveedor: string;
+  proveedor_key: string;
+  contable_total: number;
+  contable_count: number;
+  fudo_total: number;
+  fudo_count: number;
+  diferencia: number;
+  disidencias_count: number;
+  estado: "ok" | "faltante_en_fudo" | "faltante_en_contable" | "diferencia";
+  items_contable: ContableLedgerItem[];
+  items_fudo: FudoExpenseRecord[];
+}
+
+export function buildProveedoresResumen(
+  contableItems: ContableLedgerItem[],
+  fudoExpenses: FudoExpenseRecord[]
+): ProveedorCruceResumen[] {
+  const map = new Map<string, ProveedorCruceResumen>();
+
+  const ensureEntry = (rawName: string, rawKey?: string) => {
+    const key = rawKey || normProvider(rawName) || "sin proveedor";
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        proveedor: rawName || "Sin especificar",
+        proveedor_key: key,
+        contable_total: 0,
+        contable_count: 0,
+        fudo_total: 0,
+        fudo_count: 0,
+        diferencia: 0,
+        disidencias_count: 0,
+        estado: "ok",
+        items_contable: [],
+        items_fudo: [],
+      };
+      map.set(key, entry);
+    }
+    return entry;
+  };
+
+  for (const it of contableItems) {
+    if (it.origen_clasificado !== "proveedores_varios") continue;
+    const entry = ensureEntry(it.proveedor, it.proveedor_key);
+    entry.contable_total = round(entry.contable_total + it.monto_efectivo, 2);
+    entry.contable_count += 1;
+    entry.items_contable.push(it);
+    if (
+      !it.resuelto &&
+      (it.estado_conciliacion === "faltante_en_fudo" ||
+        it.estado_conciliacion === "discrepancia_monto")
+    ) {
+      entry.disidencias_count += 1;
+    }
+  }
+
+  const matchedFudoIds = new Set(
+    contableItems.map((i) => i.fudo_expense_id).filter(Boolean)
+  );
+
+  for (const f of fudoExpenses) {
+    if (f.origen_fudo === "caja_principal" || f.origen_fudo === "caja_grande") {
+      continue;
+    }
+    const entry = ensureEntry(f.proveedor, f.proveedor_key);
+    entry.fudo_total = round(entry.fudo_total + f.monto, 2);
+    entry.fudo_count += 1;
+    entry.items_fudo.push(f);
+    if (!matchedFudoIds.has(f.id)) {
+      entry.disidencias_count += 1;
+    }
+  }
+
+  return Array.from(map.values())
+    .map((p) => {
+      const diff = round(p.contable_total - p.fudo_total, 2);
+      const tol = Math.max(200, Math.max(p.contable_total, p.fudo_total) * 0.015);
+      let estado: ProveedorCruceResumen["estado"] = "ok";
+      if (p.contable_count > 0 && p.fudo_count === 0) {
+        estado = "faltante_en_fudo";
+      } else if (p.fudo_count > 0 && p.contable_count === 0) {
+        estado = "faltante_en_contable";
+      } else if (Math.abs(diff) > tol || p.disidencias_count > 0) {
+        estado = "diferencia";
+      }
+      return {
+        ...p,
+        diferencia: diff,
+        estado,
+      };
+    })
+    .sort((a, b) => {
+      if (a.disidencias_count !== b.disidencias_count) {
+        return b.disidencias_count - a.disidencias_count;
+      }
+      return Math.max(b.contable_total, b.fudo_total) - Math.max(a.contable_total, a.fudo_total);
+    });
+}
+
 export function crossCheckContableWithFudo(
   contableItems: ContableLedgerItem[],
   fudoExpensesInput: Array<Partial<FudoExpenseRecord> & { id: string; proveedor: string; monto: number; fecha: string }>
@@ -579,12 +679,15 @@ export function crossCheckContableWithFudo(
     ),
   };
 
+  const proveedoresResumen = buildProveedoresResumen(evaluated, fudoExpenses);
+
   return {
     items: evaluated,
     checkedRows: evaluated,
     fudo_sin_contable: fudoSinContable,
     fudoOnlyExpenses: fudoSinContable,
     discrepancias_pendientes: discrepanciasPendientes,
+    proveedores_resumen: proveedoresResumen,
     resumen,
     totales: resumen,
   };
@@ -1165,6 +1268,8 @@ export async function getContableReconciliation(mesKeyOrTab = "NOVIEMBRE 26") {
     ),
   };
 
+  const proveedoresResumen = buildProveedoresResumen(items, fudoExpenses);
+
   return {
     ok: true,
     hoja_mes: hojaMes,
@@ -1173,6 +1278,7 @@ export async function getContableReconciliation(mesKeyOrTab = "NOVIEMBRE 26") {
     items,
     fudo_sin_contable: fudoSinContable,
     discrepancias_pendientes: discrepanciasPendientes,
+    proveedores_resumen: proveedoresResumen,
     resumen,
     totales: resumen,
   };

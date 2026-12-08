@@ -242,6 +242,14 @@ CREATE TABLE IF NOT EXISTS contable_ledger (
 );
 CREATE INDEX IF NOT EXISTS ix_contable_mes ON contable_ledger(mes_key);
 CREATE INDEX IF NOT EXISTS ix_contable_fecha ON contable_ledger(fecha);
+
+CREATE TABLE IF NOT EXISTS balance_mensual_snapshots (
+    mes_key        TEXT PRIMARY KEY,
+    hoja_nombre    TEXT NOT NULL DEFAULT '',
+    sheet_url      TEXT NOT NULL DEFAULT '',
+    payload        TEXT NOT NULL,
+    actualizado_en TEXT DEFAULT (datetime('now'))
+);
 `;
 
 let activeDbOverride: DatabaseSyncInstance | null = null;

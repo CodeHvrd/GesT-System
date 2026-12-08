@@ -121,6 +121,24 @@ export async function ensurePgSchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS ix_pg_sinv_prov ON supplier_invoices(proveedor_key);
       CREATE INDEX IF NOT EXISTS ix_pg_sinv_estado ON supplier_invoices(estado_pago);
       CREATE INDEX IF NOT EXISTS ix_pg_sinv_venc ON supplier_invoices(fecha_vencimiento);
+
+      CREATE TABLE IF NOT EXISTS product_cost_overrides (
+        venue_id   BIGINT NOT NULL,
+        product_id BIGINT NOT NULL,
+        cost       NUMERIC(12,4) NOT NULL,
+        source     TEXT NOT NULL DEFAULT 'sheet',
+        note       TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (venue_id, product_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS balance_mensual_snapshots (
+        mes_key        TEXT PRIMARY KEY,
+        hoja_nombre    TEXT NOT NULL DEFAULT '',
+        sheet_url      TEXT NOT NULL DEFAULT '',
+        payload        JSONB NOT NULL,
+        actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
     `);
   });
 }

@@ -27,6 +27,9 @@ export interface AppConfig {
   sheet_contable_id: string;
   sheet_contable_gid: number;
   sheet_contable_url: string;
+  sheet_balance_id: string;
+  sheet_balance_gid: number;
+  sheet_balance_url: string;
   fudo_sync_hours_arg: string[];
   last_scheduled_sync_slot?: string;
   last_sync_at?: string;
@@ -57,6 +60,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   sheet_contable_gid: 1313414032,
   sheet_contable_url:
     "https://docs.google.com/spreadsheets/d/1gNitzY7n44UYr1FP-RFpIPchRT4A1oSh/edit?gid=1313414032#gid=1313414032",
+  sheet_balance_id: "",
+  sheet_balance_gid: 0,
+  sheet_balance_url: "",
   fudo_sync_hours_arg: ["02:00", "16:00"],
   google_api_key: "",
   apps_script_webhook_url: "",
@@ -165,6 +171,10 @@ export function loadConfig(customPath: string = CONFIG_PATH): AppConfig {
       const dbSecret = getSetting("fudo_api_secret");
       if (dbSecret) cfg.fudo_api_secret = dbSecret.trim();
     }
+    if (!cfg.sheet_balance_url) {
+      const dbBal = getSetting("sheet_balance_url");
+      if (dbBal) cfg.sheet_balance_url = dbBal.trim();
+    }
   } catch {
     // ignore
   }
@@ -176,8 +186,14 @@ export function loadConfig(customPath: string = CONFIG_PATH): AppConfig {
   if (!cfg.fudo_api_secret && process.env.FUDO_API_SECRET) {
     cfg.fudo_api_secret = process.env.FUDO_API_SECRET.trim();
   }
+  if (!cfg.sheet_balance_url && process.env.BALANCE_MENSUAL_SHEET_URL) {
+    cfg.sheet_balance_url = process.env.BALANCE_MENSUAL_SHEET_URL.trim();
+  }
   if (cfg.sheet_url && !cfg.sheet_id) {
     cfg.sheet_id = sheetIdFromUrl(cfg.sheet_url);
+  }
+  if (cfg.sheet_balance_url && !cfg.sheet_balance_id) {
+    cfg.sheet_balance_id = sheetIdFromUrl(cfg.sheet_balance_url);
   }
   return cfg;
 }
@@ -196,6 +212,13 @@ export function saveConfig(
   } else if (next.sheet_id) {
     next.sheet_id = sheetIdFromUrl(next.sheet_id);
   }
+  if (next.sheet_balance_url) {
+    next.sheet_balance_id = sheetIdFromUrl(next.sheet_balance_url);
+    const gm = /[?&#]gid=(\d+)/.exec(next.sheet_balance_url);
+    if (gm) next.sheet_balance_gid = Number(gm[1]);
+  } else if (next.sheet_balance_id) {
+    next.sheet_balance_id = sheetIdFromUrl(next.sheet_balance_id);
+  }
 
   // Escribir en config.json
   try {
@@ -211,6 +234,9 @@ export function saveConfig(
     }
     if (next.fudo_api_secret) {
       setSetting("fudo_api_secret", next.fudo_api_secret);
+    }
+    if (next.sheet_balance_url !== undefined) {
+      setSetting("sheet_balance_url", next.sheet_balance_url || "");
     }
   } catch {
     // ignore

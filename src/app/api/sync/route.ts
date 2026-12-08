@@ -162,6 +162,7 @@ export async function POST(request: Request) {
             pg_synced: pgSync.ok,
             pg_sales_written: pgSync.sales_written,
             pg_expenses_written: pgSync.expenses_written,
+            pg_backfilled_items: pgSync.backfilled_items || 0,
           };
         } catch (pgErr) {
           pgInfo = {
@@ -186,6 +187,7 @@ export async function POST(request: Request) {
           inserted: fudoRes.lines.length,
           sales_closed: fudoRes.stats.sales_closed,
           stats: fudoRes.stats,
+          catalog_stats: fudoRes.catalogStats,
           ...expensesInfo,
           ...pgInfo,
         };

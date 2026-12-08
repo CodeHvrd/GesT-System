@@ -173,8 +173,19 @@ export default function HomePage() {
           json.fudo.pg_sales_written ??
           json.fudo.inserted ??
           0;
+        const cs = json.fudo.catalog_stats;
+        const catTxt = cs
+          ? ` · Catálogo CMV: ${cs.with_cost}/${cs.total} con costo (${cs.from_components_cost} receta Fudo)`
+          : "";
+        const bfTxt =
+          json.fudo.pg_backfilled_items > 0
+            ? ` · ${json.fudo.pg_backfilled_items} ítems históricos actualizados`
+            : "";
+        const pgErrTxt = json.fudo.pg_error
+          ? ` · Aviso Neon: ${json.fudo.pg_error}`
+          : "";
         setBannerMsg(
-          `Fudo sincronizado: ${count} ventas cerradas actualizadas (${json.fudo.desde} al ${json.fudo.hasta}).`
+          `Fudo sincronizado: ${count} ventas (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${pgErrTxt}.`
         );
         await fetchAllData();
       } else {

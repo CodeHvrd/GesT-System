@@ -373,6 +373,60 @@ describe("Next.js Divided API Routes & Auth Middleware", () => {
     expect(deleted.pagadas.length).toBe(1);
   });
 
+  it("ignores unit counts (e.g. 'TOTAL UNIDADES: 288') as money total and accurately parses AFIP tabular footer ('Comercial del Mar S.A.')", async () => {
+    // Caso 1: Factura donde aparece "TOTAL UNIDADES: 288" y el monto está en pesos con decimales
+    const scanUnits = await (
+      await postScanInvoice(
+        new Request("http://localhost:3000/api/invoices/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ocr_text:
+              "Estilo Trigo\nFACTURA B 0000-00002107\nFecha: 05/12/2026\nTOTAL UNIDADES: 288\nIMPORTE TOTAL: $ 142.500,00",
+          }),
+        })
+      )
+    ).json();
+    expect(scanUnits.ok).toBe(true);
+    expect(scanUnits.scanned.monto).toBe(142500);
+
+    // Caso 2: Factura donde solo se lee "TOTAL UNIDADES: 288" y el monto es ilegible -> NO debe poner 288 como monto
+    const scanUnitsOnly = await (
+      await postScanInvoice(
+        new Request("http://localhost:3000/api/invoices/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ocr_text:
+              "Estilo Trigo\nFACTURA B 0000-00002107\nFecha: 05/12/2026\nTOTAL UNIDADES: 288",
+          }),
+        })
+      )
+    ).json();
+    expect(scanUnitsOnly.ok).toBe(true);
+    expect(scanUnitsOnly.scanned.monto).toBe(0);
+    expect(scanUnitsOnly.scanned.campos_incompletos).toContain("monto");
+
+    // Caso 3: Factura AFIP tabular como Comercial del Mar S.A.
+    const scanTabular = await (
+      await postScanInvoice(
+        new Request("http://localhost:3000/api/invoices/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ocr_text:
+              "Comercial del Mar S.A.  A  COMPROBANTE: FACTURA A1000-00450756\nFECHA: 05/12/2026\nRazón Social: 008227 BOURDETTE ULISES\nSUBTOTAL IMPUESTO INTERNO SUBTOTAL IVA INSCRIPTO PERC IIBB PERC IVA TOTAL\n138343.30 16126.87 154470.17 29063.09 0.00 0.00 183533.24",
+          }),
+        })
+      )
+    ).json();
+    expect(scanTabular.ok).toBe(true);
+    expect(scanTabular.scanned.proveedor).toBe("Comercial del Mar S.A.");
+    expect(scanTabular.scanned.numero_factura).toBe("1000-00450756");
+    expect(scanTabular.scanned.fecha_emision).toBe("2026-12-05");
+    expect(scanTabular.scanned.monto).toBe(183533.24);
+  });
+
   it("enforces Basic Auth in middleware when PORTAL_PASS is set, while exempting /api/healthz", () => {
     const prevPass = process.env.PORTAL_PASS;
     process.env.PORTAL_PASS = "secret123";

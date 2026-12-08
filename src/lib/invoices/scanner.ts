@@ -77,8 +77,8 @@ function extractInvoiceNumber(text: string): { numero: string; tipo: string } {
     ? norm(tipoMatch[0]).toUpperCase()
     : "FACTURA";
 
-  // Formato punto de venta + número: 0001-00012345 o 00001 - 00045678
-  const pvMatch = /\b(\d{4,5})\s*[-–]\s*(\d{6,8})\b/.exec(text);
+  // Formato punto de venta + número: 0001-00012345, A1000-00450756 o 00001 - 00045678
+  const pvMatch = /(?:^|[^0-9])(?:[ABCX]\s*)?(\d{4,5})\s*[-–]\s*(\d{6,8})\b/i.exec(text);
   if (pvMatch) {
     return {
       numero: `${pvMatch[1].padStart(4, "0")}-${pvMatch[2].padStart(8, "0")}`,
@@ -122,56 +122,105 @@ function extractEmissionDate(text: string): string {
   return "";
 }
 
+function extractCurrencyCandidates(line: string): Array<{
+  val: number;
+  hasDecimalOrSymbol: boolean;
+}> {
+  const out: Array<{ val: number; hasDecimalOrSymbol: boolean }> = [];
+  // Coincide montos con signo $, separador de miles, o decimales (.XX / ,XX), o enteros de monto
+  const re =
+    /(\$\s*)?([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{1,9}[.,][0-9]{2}|[0-9]{3,9})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line)) !== null) {
+    const hasDollar = Boolean(m[1]);
+    const rawNum = m[2];
+    const hasDec = /[.,][0-9]{2}$/.test(rawNum);
+    const hasThousands = /[.,][0-9]{3}(?:[.,]|$)/.test(rawNum);
+    const val = parseNumber(rawNum);
+    if (val <= 0 || val >= 80_000_000) continue;
+    // Descartar códigos de producto / CUIT / años / cantidades pequeñas si no tienen $ ni decimales
+    if (!hasDollar && !hasDec && !hasThousands) {
+      // Si parece año (2020..2035) o entero sin decimales menor a 1000 (ej. 288 unidades), marcarlo como baja confianza
+      if (val >= 2018 && val <= 2035) continue;
+    }
+    out.push({
+      val: round(val, 2),
+      hasDecimalOrSymbol: hasDollar || hasDec || hasThousands,
+    });
+  }
+  return out;
+}
+
+const UNIT_TOTAL_LINE_RE =
+  /(?:TOTAL\s+(?:DE\s+)?(?:UNIDADES|UNID\.?|U\.?|CANT(?:IDAD)?|BULTOS|ITEMS|[ÍI]TEMS|ART[ÍI]CULOS|CAJAS|PAQUETES|KG|KILOS|LITROS|PIEZAS|ENVASES|DOCENAS)|(?:CANT(?:IDAD)?|UNID(?:ADES)?|BULTOS)\.?\s+TOTAL)/i;
+
 function extractTotalAmount(text: string): number {
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
-  // 1. Buscar líneas con TOTAL / IMPORTE TOTAL / A PAGAR / NETO
-  const totalRegex =
-    /(?:IMPORTE\s+TOTAL|TOTAL\s+A\s+PAGAR|TOTAL\s+FACTURA|NETO\s+A\s+PAGAR|\bTOTAL\b)[^0-9$]*\$?\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{3,9}(?:[.,][0-9]{1,2})?)/i;
-
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (/SUB\s*TOTAL/i.test(line) && !/IMPORTE\s+TOTAL/i.test(line)) continue;
-    const m = totalRegex.exec(line);
-    if (m) {
-      const val = parseNumber(m[1]);
-      if (val > 0) return round(val, 2);
-    }
-  }
-
-  // 2. Si "TOTAL" está en una línea y el monto en la siguiente
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (/\b(?:IMPORTE\s+TOTAL|TOTAL)\b/i.test(lines[i]) && !/SUB\s*TOTAL/i.test(lines[i])) {
-      const nextLine = lines[i + 1] || "";
-      const mNext = /\$?\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{2})?|[0-9]{3,9}(?:[.,][0-9]{2})?)/.exec(
-        nextLine
-      );
-      if (mNext) {
-        const val = parseNumber(mNext[1]);
-        if (val > 0) return round(val, 2);
+  // Recolectar primero todos los importes monetarios claros (con $ o con decimales .XX / ,XX) en todo el texto
+  const globalStrongAmounts: number[] = [];
+  for (const line of lines) {
+    if (UNIT_TOTAL_LINE_RE.test(line)) continue;
+    for (const c of extractCurrencyCandidates(line)) {
+      if (c.hasDecimalOrSymbol) {
+        globalStrongAmounts.push(c.val);
       }
     }
   }
+  const maxGlobalStrong =
+    globalStrongAmounts.length > 0 ? Math.max(...globalStrongAmounts) : 0;
 
-  // 3. Buscar todos los importes con signo $ o formato decimal de moneda y tomar el mayor razonable
-  const moneyMatches =
-    text.match(/\$\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{1,2})?|[0-9]{3,9}(?:[.,][0-9]{1,2})?)/g) ||
-    text.match(/\b([0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{2})\b/g) ||
-    [];
+  // 1. Buscar líneas con TOTAL / IMPORTE TOTAL / A PAGAR (ignorando totales de unidades/bultos/cantidades)
+  const totalLabelRe =
+    /(?:IMPORTE\s+TOTAL|TOTAL\s+A\s+PAGAR|TOTAL\s+FACTURA|TOTAL\s+GENERAL|NETO\s+A\s+PAGAR|\bTOTAL\b)/i;
 
-  let maxAmount = 0;
-  for (const raw of moneyMatches) {
-    const val = parseNumber(raw);
-    // Evitar confundir un CUIT o número de comprobante sin decimales con un monto
-    if (val > maxAmount && val < 80_000_000) {
-      maxAmount = val;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (UNIT_TOTAL_LINE_RE.test(line)) continue;
+    if (/SUB\s*TOTAL/i.test(line) && !/(?:IMPORTE\s+TOTAL|\bTOTAL\s*$|\bTOTAL\b[^A-Z]*[0-9$])/i.test(line)) {
+      continue;
+    }
+    const labelMatch = totalLabelRe.exec(line);
+    if (!labelMatch) continue;
+
+    // 1a. Buscar importes en la misma línea DESPUÉS de la palabra TOTAL
+    const afterTotal = line.slice(labelMatch.index + labelMatch[0].length);
+    const sameLineCands = extractCurrencyCandidates(afterTotal);
+    const strongSame = sameLineCands.filter((c) => c.hasDecimalOrSymbol);
+    if (strongSame.length > 0) {
+      // Tomar el último/mayor importe fuerte en esa línea
+      return strongSame[strongSame.length - 1].val;
+    }
+
+    // 1b. Factura tabular AFIP (ej. cabecera "SUBTOTAL ... IVA ... TOTAL" en línea i y montos en línea i+1)
+    const nextLine = lines[i + 1] || "";
+    if (nextLine && !UNIT_TOTAL_LINE_RE.test(nextLine)) {
+      const nextCands = extractCurrencyCandidates(nextLine);
+      const strongNext = nextCands.filter((c) => c.hasDecimalOrSymbol);
+      if (strongNext.length > 0) {
+        // En pies tabulares AFIP el TOTAL está en la última columna y es el mayor monto de la fila
+        const lastVal = strongNext[strongNext.length - 1].val;
+        const maxNext = Math.max(...strongNext.map((c) => c.val));
+        return lastVal >= maxNext * 0.9 ? lastVal : maxNext;
+      }
+    }
+
+    // 1c. Solo aceptar entero sin decimales si es razonable (>= 1000) y NO hay importes con decimales mayores en el documento
+    const fallbackInt = sameLineCands.filter((c) => c.val >= 1000);
+    if (fallbackInt.length > 0 && maxGlobalStrong === 0) {
+      return fallbackInt[fallbackInt.length - 1].val;
     }
   }
 
-  return round(maxAmount, 2);
+  // 2. Fallback: tomar el mayor importe monetario claro (con $ o decimales .XX/,XX) del comprobante
+  if (maxGlobalStrong > 0) {
+    return round(maxGlobalStrong, 2);
+  }
+
+  return 0;
 }
 
 function extractProviderAndItems(
@@ -203,29 +252,24 @@ function extractProviderAndItems(
     .map((l) => norm(l))
     .filter((l) => l.length >= 3);
 
-  // 2. Buscar línea explícita de Proveedor / Razón Social
-  for (const line of lines.slice(0, 12)) {
-    const m = /(?:RAZ[OÓ]N\s+SOCIAL|PROVEEDOR|EMISOR)[:.\s]+(.+)/i.exec(line);
-    if (m && norm(m[1]).length >= 3) {
-      const prov = norm(m[1]).replace(/\s+CUIT.*$/i, "");
-      return {
-        proveedor: prov,
-        categoria: inferCategoryFromText(text),
-        medio_pago: "Cta. Corriente",
-        descripcion: "",
-      };
-    }
-  }
-
-  // 3. Buscar línea con S.R.L. / S.A. / S.A.S. / DISTRIBUIDORA / PAPELERA / FRIGORIFICO
-  for (const line of lines.slice(0, 10)) {
+  // 2. Buscar primero el EMISOR en el encabezado (S.A. / S.R.L. / S.A.S. / DISTRIBUIDORA / PAPELERA / FRIGORIFICO)
+  //    antes que "Razón Social:", que en facturas AFIP suele ser el cliente comprador.
+  for (const line of lines.slice(0, 8)) {
     if (
-      /\b(S\.?R\.?L\.?|S\.?A\.?S?\.?|DISTRIBUIDORA|FRIGORIFICO|PAPELERA|PANADERIA|LACTEOS|BEBIDAS)\b/i.test(
+      /\b(S\.?R\.?L\.?|S\.?A\.?S?\.?|DISTRIBUIDORA|FRIGORIFICO|PAPELERA|PANADERIA|LACTEOS|BEBIDAS|COMERCIAL)\b/i.test(
         line
       ) &&
-      !/^(FACTURA|ORIGINAL|DUPLICADO|FECHA|CUIT|RESPONSABLE)/i.test(line)
+      !/^(FACTURA|ORIGINAL|DUPLICADO|FECHA|CUIT|RESPONSABLE|RAZ[OÓ]N\s+SOCIAL|DOMICILIO|ALIAS)/i.test(
+        line
+      )
     ) {
-      const clean = line.replace(/\bCUIT\b.*$/i, "").trim();
+      const clean = line
+        .replace(/\bCUIT\b.*$/i, "")
+        .replace(/\bCOMPROBANTE\b.*$/i, "")
+        .replace(/\bFACTURA\b.*$/i, "")
+        .trim()
+        .replace(/\s+[ABCX]$/, "")
+        .trim();
       if (clean.length >= 3 && clean.length <= 60) {
         return {
           proveedor: clean,
@@ -234,6 +278,20 @@ function extractProviderAndItems(
           descripcion: "",
         };
       }
+    }
+  }
+
+  // 3. Buscar línea explícita de Proveedor / Emisor (evitando "Razón Social" del receptor/cliente si tiene código de cliente)
+  for (const line of lines.slice(0, 12)) {
+    const m = /(?:PROVEEDOR|EMISOR)[:.\s]+(.+)/i.exec(line);
+    if (m && norm(m[1]).length >= 3) {
+      const prov = norm(m[1]).replace(/\s+CUIT.*$/i, "");
+      return {
+        proveedor: prov,
+        categoria: inferCategoryFromText(text),
+        medio_pago: "Cta. Corriente",
+        descripcion: "",
+      };
     }
   }
 
@@ -380,14 +438,17 @@ export async function scanInvoicePayload(payload: {
         geminiKey
       )}`;
       const prompt = `Analizá esta foto de una factura o comprobante de proveedor gastronómico en Argentina.
+IMPORTANTE:
+- "proveedor" es el EMISOR de la factura (encabezado superior, ej. "Comercial del Mar S.A."), NO el comprador/cliente ("Razón Social" debajo).
+- "monto" es el IMPORTE TOTAL EN PESOS ($) al pie de la factura (ej. 183533.24), NUNCA la cantidad total de unidades/bultos ni el subtotal.
 Extraé todo lo que sea legible y devolvé ÚNICAMENTE un JSON válido con estas claves:
 {
-  "proveedor": "nombre del proveedor o vacío si es ilegible",
-  "cuit": "XX-XXXXXXXX-X o vacío",
+  "proveedor": "nombre del proveedor emisor o vacío si es ilegible",
+  "cuit": "XX-XXXXXXXX-X del emisor o vacío",
   "numero_factura": "0001-00012345 o vacío si es ilegible",
   "tipo_comprobante": "FACTURA A / FACTURA B / REMITO / TICKET",
   "fecha_emision": "YYYY-MM-DD o vacío si es ilegible",
-  "monto": número decimal del total (0 si es ilegible),
+  "monto": número decimal del IMPORTE TOTAL en pesos (0 si es ilegible; nunca cantidad de unidades),
   "descripcion": "resumen corto de los artículos o insumos",
   "texto_transcrito": "transcripción de las líneas visibles"
 }`;

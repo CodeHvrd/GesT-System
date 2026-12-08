@@ -87,7 +87,7 @@ async function runBrowserOcr(imageDataUrl: string): Promise<string> {
   return "";
 }
 
-function compressImageFile(file: File, maxWidth = 1400): Promise<string> {
+function compressImageFile(file: File, maxWidth = 1800): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -104,7 +104,7 @@ function compressImageFile(file: File, maxWidth = 1400): Promise<string> {
           return;
         }
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", 0.84));
+        resolve(canvas.toDataURL("image/jpeg", 0.9));
       };
       img.onerror = () => resolve(result);
       img.src = result;
@@ -474,18 +474,36 @@ export function FacturasSection() {
     }
   }
 
+  function resetInvoiceForm() {
+    const nowDay = todayAr();
+    setFormProveedor("");
+    setFormNumero("");
+    setFormCategoria("Materia Prima / Insumos");
+    setFormFechaEmision(nowDay);
+    setFormFechaVencimiento(addDays(nowDay, 7));
+    setFormMonto("");
+    setFormMedioPago("Cta. Corriente");
+    setFormEstadoPago("pendiente");
+    setFormDescripcion("");
+    setManualOcrHint("");
+    setAutoFields([]);
+    setMissingFields([]);
+  }
+
   function applyScannedResult(scanned: any, sourceLabel: string) {
     if (!scanned) return;
-    if (scanned.proveedor) setFormProveedor(scanned.proveedor);
-    if (scanned.numero_factura) setFormNumero(scanned.numero_factura);
-    if (scanned.categoria) setFormCategoria(scanned.categoria);
-    if (scanned.fecha_emision) setFormFechaEmision(scanned.fecha_emision);
-    setFormFechaVencimiento(scanned.fecha_vencimiento || addDays(todayAr(), 7));
-    if (scanned.monto && Number(scanned.monto) > 0) {
-      setFormMonto(String(scanned.monto));
-    }
-    if (scanned.medio_pago) setFormMedioPago(scanned.medio_pago);
-    if (scanned.descripcion) setFormDescripcion(scanned.descripcion);
+    const nowDay = todayAr();
+    // Sobrescribir SIEMPRE cada campo (nunca conservar valores viejos de una factura anterior)
+    setFormProveedor(scanned.proveedor || "");
+    setFormNumero(scanned.numero_factura || "");
+    setFormCategoria(scanned.categoria || "Materia Prima / Insumos");
+    setFormFechaEmision(scanned.fecha_emision || nowDay);
+    setFormFechaVencimiento(scanned.fecha_vencimiento || addDays(nowDay, 7));
+    setFormMonto(
+      scanned.monto && Number(scanned.monto) > 0 ? String(scanned.monto) : ""
+    );
+    setFormMedioPago(scanned.medio_pago || "Cta. Corriente");
+    setFormDescripcion(scanned.descripcion || "");
 
     const auto: string[] = scanned.campos_autocompletados || [];
     const inc: string[] = scanned.campos_incompletos || [];
@@ -518,10 +536,12 @@ export function FacturasSection() {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    // Limpiar por completo cualquier dato y texto OCR de una factura anterior antes de analizar la nueva foto
+    resetInvoiceForm();
     setShowLoadCard(true);
     setScanningPhoto(true);
     setScanStatus(
-      "Procesando foto de la factura y extrayendo datos legibles..."
+      "Procesando nueva foto de la factura y extrayendo datos legibles..."
     );
     try {
       const dataUrl = await compressImageFile(file);
@@ -530,19 +550,18 @@ export function FacturasSection() {
       const localText = await runBrowserOcr(dataUrl);
       const res = await fetch("/api/invoices/scan", {
         method: "POST",
+        cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           image_base64: dataUrl,
           mime_type: file.type || "image/jpeg",
-          ocr_text: [localText, manualOcrHint].filter(Boolean).join("\n"),
+          ocr_text: localText,
           file_name: file.name,
         }),
       });
       const json = await res.json();
       if (json.ok && json.scanned) {
-        if (json.scanned.texto_detectado) {
-          setManualOcrHint(json.scanned.texto_detectado);
-        }
+        setManualOcrHint(json.scanned.texto_detectado || localText || "");
         applyScannedResult(json.scanned, "Foto analizada");
       } else {
         setScanStatus(
@@ -606,14 +625,7 @@ export function FacturasSection() {
       const json = await res.json();
       if (json.ok) {
         setData(json);
-        setFormProveedor("");
-        setFormNumero("");
-        setFormMonto("");
-        setFormDescripcion("");
-        setFormFechaEmision(today);
-        setFormFechaVencimiento(defaultDue7);
-        setAutoFields([]);
-        setMissingFields([]);
+        resetInvoiceForm();
         setPhotoPreview(null);
         setShowLoadCard(false);
         setActionBanner({

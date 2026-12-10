@@ -127,11 +127,11 @@ export function GastosVirtualesPanel({
 
   function handleDownloadTemplateCsv() {
     const csv = [
-      "Fecha,Titular,Billetera / Banco,Categoria,Proveedor / Destinatario,Detalle / Comprobante,Monto",
-      "02/12/2026,Leandro,Mercado Pago,Proveedores / Mercadería,Los Gringos,Transferencia factura A 0001-00012345,260662",
-      "03/12/2026,Leandro,Banco Provincia,Servicios Públicos,EDEA,Pago boleta luz noviembre,420000",
-      "04/12/2026,Ulises,Mercado Pago,Sueldos y Personal,Sacha,Adelanto quincena,150000",
-      "05/12/2026,Ulises,Banco Provincia / PeYa,Software y Marketing,Sistema FUDO,Abono mensual,105450",
+      "Fecha,Billetera / Banco,Categoria,Proveedor / Destinatario,Detalle / Comprobante,Monto",
+      "02/12/2026,Mercado Pago,Proveedores / Mercadería,Los Gringos,Transferencia factura A 0001-00012345,260662",
+      "03/12/2026,Banco Provincia,Servicios Públicos,EDEA,Pago boleta luz noviembre,420000",
+      "04/12/2026,Mercado Pago,Sueldos y Personal,Sacha,Adelanto quincena,150000",
+      "05/12/2026,Banco Provincia / PeYa,Software y Marketing,Sistema FUDO,Abono mensual,105450",
     ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);

@@ -243,4 +243,24 @@ TOTAL,"$1,250,000.00","$2,840,500.50","$610,000.00"`;
     expect(parsed[2].billetera).toBe("Banco Macro");
     expect(parsed[2].monto).toBe(610000);
   });
+
+  it("parses live multi-block Facturación Digital format (NOVIEMBRE 26) with 4 wallet blocks and exact dates", () => {
+    const novDigitalCsv = `"PAGOS TRANSFERENCIA (mercadoPAGO) Fecha","Cuenta","Monto","COMENTARIOS ","PAGOS TRANSFERENCIA (Cta prov) Fecha","Cuenta","Monto","COMENTARIOS ","PAGOS TRANSFERENCIA (mercado pago) Fecha","Cuenta","Monto","COMENTARIOS ","","PAGOS TRANSFERENCIA (pvcia y PEYA) Fecha","Cuenta","Monto","COMENTARIOS "
+"1/11/2026","Leandro","","","1/11/2026","Leandro","","","1/11/2026","Ulises","$405,450.00","Sacha - Fudo","","1/11/2026","Ulises","$271,900.00","Ulises (peya)"
+"5/11/2026","Leandro","$905,600.00","LosGringos / AmiGrafica","5/11/2026","Leandro","$947,600.00","Leandro / Carolina / TinchoCM","5/11/2026","Ulises","","","","5/11/2026","Ulises","",""
+"","","$905,600.00","","","","$947,600.00","","","","$405,450.00","","","","","$271,900.00",""`;
+
+    const parsed = parseGastosVirtualesGrid(parseCsv(novDigitalCsv), {
+      mesKey: "2026-11",
+      hojaOrigen: "NOVIEMBRE 26",
+    });
+
+    expect(parsed.length).toBe(4);
+    const total = parsed.reduce((s, r) => s + r.monto, 0);
+    expect(total).toBe(905600 + 947600 + 405450 + 271900);
+    expect(parsed.some((r) => r.billetera === "Mercado Pago (Leandro)" && r.monto === 905600)).toBe(true);
+    expect(parsed.some((r) => r.billetera === "Banco Provincia (Leandro)" && r.monto === 947600)).toBe(true);
+    expect(parsed.some((r) => r.billetera === "Mercado Pago (Ulises)" && r.monto === 405450)).toBe(true);
+    expect(parsed.some((r) => r.billetera === "Banco Provincia / PeYa (Ulises)" && r.monto === 271900)).toBe(true);
+  });
 });

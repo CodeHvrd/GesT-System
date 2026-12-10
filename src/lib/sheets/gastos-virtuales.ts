@@ -46,12 +46,26 @@ export interface VirtualExpensesSummary {
 
 function detectWalletName(text: string): string {
   const k = normKey(text);
-  if (k.includes("mercado") || k.includes("mp")) return "Mercado Pago";
+  if (k.includes("peya") && (k.includes("pvcia") || k.includes("prov"))) {
+    return "Banco Provincia / PeYa";
+  }
+  if (k.includes("peya")) return "PedidosYa Wallet";
+  if (k.includes("mercado") || k.includes("mercadopago") || /\bmp\b/.test(k)) {
+    return "Mercado Pago";
+  }
   if (k.includes("galicia")) return "Banco Galicia";
   if (k.includes("santander")) return "Banco Santander";
   if (k.includes("macro")) return "Banco Macro";
   if (k.includes("nacion") || k.includes("bna")) return "Banco Nación";
-  if (k.includes("provincia") || k.includes("cuenta dni") || k.includes("dni")) return "Banco Provincia / Cuenta DNI";
+  if (
+    k.includes("provincia") ||
+    k.includes("pvcia") ||
+    k.includes("cta prov") ||
+    k.includes("cuenta dni") ||
+    /\bdni\b/.test(k)
+  ) {
+    return "Banco Provincia";
+  }
   if (k.includes("bbva") || k.includes("frances")) return "BBVA";
   if (k.includes("icbc")) return "ICBC";
   if (k.includes("brubank")) return "Brubank";
@@ -59,7 +73,9 @@ function detectWalletName(text: string): string {
   if (k.includes("naranja")) return "Naranja X";
   if (k.includes("modo")) return "MODO";
   if (k.includes("transf")) return "Transferencia Bancaria";
-  if (k.includes("debito") || k.includes("credito") || k.includes("tarjeta")) return "Tarjeta / Débito";
+  if (k.includes("debito") || k.includes("credito") || k.includes("tarjeta")) {
+    return "Tarjeta / Débito";
+  }
   return norm(text) || "Billetera / Banco";
 }
 
@@ -75,10 +91,11 @@ function inferVirtualCategory(text: string): string {
 }
 
 /**
- * Parsea tanto:
- * 1. Planilla estructurada fila por gasto (`Fecha | Proveedor | Billetera/Banco | Categoría | Detalle | Monto`)
- * 2. Planilla matricial "Facturación Digital" donde cada columna es una cuenta/billetera y
- *    hay una fila final `TOTAL` con los totales consolidados por cuenta (ej. los 3 totales abajo).
+ * Parsea los 3 formatos soportados de Gastos Virtuales:
+ * 1. Formato multi-bloque horizontal de "FACTURACIÓN DIGITAL" (3 o 4 bloques paralelos
+ *    `Fecha | Cuenta | Monto | COMENTARIOS` por billetera/titular, ej. OCTUBRE 26 y NOVIEMBRE 26).
+ * 2. Planilla estructurada nueva (1 pago por fila: `Fecha | Titular | Billetera / Banco | Tipo | Categoría | Proveedor | Monto | Detalle`).
+ * 3. Planilla matricial con fila final `TOTAL` por columna de cuenta.
  */
 export function parseGastosVirtualesGrid(
   rows: string[][],
@@ -86,8 +103,122 @@ export function parseGastosVirtualesGrid(
 ): VirtualExpenseItem[] {
   if (!rows || rows.length === 0) return [];
   const hojaOrigen = meta.hojaOrigen || contableTabNameForMonth(meta.mesKey);
+  const [defaultYear] = meta.mesKey.split("-");
 
-  // 1. Detectar si es planilla estructurada con columna explícita de Monto/Importe
+  // 0. Detectar formato MULTI-BLOQUE horizontal de "FACTURACIÓN DIGITAL"
+  //    (múltiples columnas "Monto" en la misma fila de cabecera, ej. 3 bloques en Oct, 4 bloques en Nov)
+  let multiHeaderRow = -1;
+  let montoCols: number[] = [];
+  for (let r = 0; r < Math.min(rows.length, 5); r++) {
+    const row = rows[r] || [];
+    const found: number[] = [];
+    for (let c = 0; c < row.length; c++) {
+      const k = normKey(row[c]);
+      if (/^(monto|importe)$/.test(k)) {
+        found.push(c);
+      }
+    }
+    if (found.length >= 2) {
+      multiHeaderRow = r;
+      montoCols = found;
+      break;
+    }
+  }
+
+  if (multiHeaderRow >= 0 && montoCols.length >= 2) {
+    const out: VirtualExpenseItem[] = [];
+    const titleRow = multiHeaderRow > 0 ? rows[multiHeaderRow - 1] || [] : [];
+    const headerRowCells = rows[multiHeaderRow] || [];
+
+    for (let bIdx = 0; bIdx < montoCols.length; bIdx++) {
+      const colMonto = montoCols[bIdx];
+      const colCuenta = colMonto - 1 >= 0 ? colMonto - 1 : -1;
+      const colFecha = colMonto - 2 >= 0 ? colMonto - 2 : -1;
+      const colComentarios =
+        colMonto + 1 < headerRowCells.length &&
+        /(comentario|detalle|observ|nota|concepto)/.test(
+          normKey(headerRowCells[colMonto + 1] || titleRow[colMonto + 1] || "")
+        )
+          ? colMonto + 1
+          : colMonto + 1;
+
+      // Obtener título del bloque (ej. "PAGOS TRANSFERENCIA (mercadoPAGO) Fecha" en headerRow o titleRow)
+      const blockTitleRaw =
+        norm(titleRow[colFecha]) ||
+        norm(titleRow[colCuenta]) ||
+        norm(titleRow[colMonto]) ||
+        norm(headerRowCells[colFecha]) ||
+        `Cuenta Virtual ${bIdx + 1}`;
+      const baseWallet = detectWalletName(blockTitleRaw);
+
+      for (let r = multiHeaderRow + 1; r < rows.length; r++) {
+        const row = rows[r] || [];
+        const rawFecha = colFecha >= 0 ? norm(row[colFecha]) : "";
+        const rawCuenta = colCuenta >= 0 ? norm(row[colCuenta]) : "";
+        const rawMonto = row[colMonto];
+        const rawComent =
+          colComentarios >= 0 && colComentarios < row.length
+            ? norm(row[colComentarios])
+            : "";
+
+        // Saltar filas de totales al pie
+        if (
+          /^total\b/i.test(rawFecha) ||
+          /^total\b/i.test(rawCuenta) ||
+          /^total\b/i.test(norm(row[0]))
+        ) {
+          continue;
+        }
+
+        const monto = parseBalanceCurrency(rawMonto);
+        if (monto === null || monto <= 0) continue;
+
+        let fecha = parseDate(rawFecha);
+        if (!fecha && rawFecha && /^\d{1,2}[\/.-]\d{1,2}$/.test(rawFecha)) {
+          fecha = parseDate(`${rawFecha}/${defaultYear}`);
+        }
+        // Si no tiene fecha válida (ej. fila resumen de totales sin palabra TOTAL), omitirla
+        if (!fecha) continue;
+
+        const titular = rawCuenta ? rawCuenta.trim() : "";
+        const billetera = titular ? `${baseWallet} (${titular})` : baseWallet;
+        const proveedor = rawComent
+          ? rawComent.slice(0, 90)
+          : `Pagos del día · ${billetera}`;
+        const rowMesKey = fecha.slice(0, 7) || meta.mesKey;
+
+        const hash = sha1Hash(
+          "vexp-fd",
+          rowMesKey,
+          bIdx,
+          r + 1,
+          fecha,
+          normKey(billetera),
+          monto
+        );
+
+        out.push({
+          hash,
+          mes_key: rowMesKey,
+          fecha,
+          proveedor,
+          proveedor_key: normProvider(proveedor),
+          billetera,
+          categoria: "Facturación Digital (Diario)",
+          descripcion: rawComent || `Movimientos consolidados del ${fecha}`,
+          monto: round(monto, 2),
+          hoja_origen: hojaOrigen,
+          fila_origen: r + 1,
+        });
+      }
+    }
+
+    if (out.length > 0) {
+      return out.sort((a, b) => b.fecha.localeCompare(a.fecha));
+    }
+  }
+
+  // 1. Detectar si es planilla estructurada nueva (1 pago por fila con columna explícita de Monto/Importe)
   let headerRow = -1;
   let colFecha = -1;
   let colProv = -1;
@@ -225,7 +356,6 @@ export function parseGastosVirtualesGrid(
 
   const out: VirtualExpenseItem[] = [];
   let lastFecha = "";
-  const [defaultYear] = meta.mesKey.split("-");
 
   for (let r = headerRow + 1; r < rows.length; r++) {
     const row = rows[r] || [];
@@ -300,6 +430,43 @@ export function parseGastosVirtualesGrid(
   return out;
 }
 
+function csvMatchesMonth(csvText: string, mesKey: string): "match" | "wrong_month" | "no_dates" {
+  const [yr, mo] = mesKey.split("-");
+  const targetMonth = Number(mo);
+  const targetYear = Number(yr);
+  if (!targetMonth || !targetYear) return "no_dates";
+
+  let matchingDates = 0;
+  let otherMonthDates = 0;
+  const sample = csvText.slice(0, 12000);
+
+  // d/m/yyyy o dd/mm/yyyy
+  const dmyRe = /\b(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = dmyRe.exec(sample)) !== null) {
+    const mm = Number(m[2]);
+    let yy = Number(m[3]);
+    if (yy < 100) yy += 2000;
+    if (mm >= 1 && mm <= 12) {
+      if (mm === targetMonth && yy === targetYear) matchingDates++;
+      else otherMonthDates++;
+    }
+  }
+
+  // yyyy-mm-dd
+  const isoRe = /\b(20\d{2})-(\d{2})-(\d{2})\b/g;
+  while ((m = isoRe.exec(sample)) !== null) {
+    const yy = Number(m[1]);
+    const mm = Number(m[2]);
+    if (mm === targetMonth && yy === targetYear) matchingDates++;
+    else otherMonthDates++;
+  }
+
+  if (matchingDates > 0) return "match";
+  if (otherMonthDates > 0) return "wrong_month";
+  return "no_dates";
+}
+
 async function fetchVirtualSheetCsv(
   sheetUrlOrId: string,
   mesKey: string,
@@ -334,6 +501,8 @@ async function fetchVirtualSheetCsv(
     )
   );
 
+  let firstNoDateFallback: { csvText: string; hojaOrigen: string } | null = null;
+
   for (const tab of candidates) {
     const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(
       tab
@@ -342,12 +511,25 @@ async function fetchVirtualSheetCsv(
       const resp = await fetch(url, { cache: "no-store" });
       if (!resp.ok) continue;
       const txt = await resp.text();
-      if (txt && !txt.trim().startsWith("<!DOCTYPE") && txt.includes(",")) {
+      if (!txt || txt.trim().startsWith("<!DOCTYPE") || !txt.includes(",")) {
+        continue;
+      }
+      // Google gviz devuelve silenciosamente la pestaña 0 (HTTP 200) si el nombre de hoja no existe.
+      // Verificamos que las fechas del CSV correspondan realmente al mes solicitado antes de aceptarla.
+      const check = csvMatchesMonth(txt, mesKey);
+      if (check === "match") {
         return { csvText: txt, hojaOrigen: tab };
+      }
+      if (check === "no_dates" && !firstNoDateFallback) {
+        firstNoDateFallback = { csvText: txt, hojaOrigen: tab };
       }
     } catch {
       // probar siguiente pestaña
     }
+  }
+
+  if (firstNoDateFallback) {
+    return firstNoDateFallback;
   }
 
   const fallbackUrl = gid

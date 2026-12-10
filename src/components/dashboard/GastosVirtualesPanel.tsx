@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Search,
+  Download,
 } from "lucide-react";
 import {
   Card,
@@ -124,6 +125,21 @@ export function GastosVirtualesPanel({
     }
   }
 
+  function handleDownloadTemplateCsv() {
+    const csv = [
+      "Fecha,Proveedor / Concepto,Billetera / Banco,Categoria,Detalle,Monto",
+      "02/12/2026,Ejemplo Proveedor,Mercado Pago,Proveedores / Compras Virtuales,Transferencia factura A,125000",
+      "03/12/2026,EDEA,Banco Galicia,Servicios,Pago boleta luz,420000",
+    ].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "plantilla-gastos-virtuales-gest.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   const wallets: Array<any> = data?.por_billetera || [];
   const cats: Array<any> = data?.por_categoria || [];
   const items: Array<any> = data?.items || [];
@@ -194,6 +210,17 @@ export function GastosVirtualesPanel({
                   </Button>
                 </>
               )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs gap-1"
+                onClick={handleDownloadTemplateCsv}
+                title="Descargar plantilla limpia para cargar pagos virtuales 1 por fila"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Plantilla CSV
+              </Button>
               <Button
                 type="button"
                 variant="outline"

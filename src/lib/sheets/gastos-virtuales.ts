@@ -75,14 +75,19 @@ function inferVirtualCategory(text: string): string {
 }
 
 /**
- * Parsea cualquier hoja de Gastos Virtuales detectando columnas por encabezado.
+ * Parsea tanto:
+ * 1. Planilla estructurada fila por gasto (`Fecha | Proveedor | Billetera/Banco | Categoría | Detalle | Monto`)
+ * 2. Planilla matricial "Facturación Digital" donde cada columna es una cuenta/billetera y
+ *    hay una fila final `TOTAL` con los totales consolidados por cuenta (ej. los 3 totales abajo).
  */
 export function parseGastosVirtualesGrid(
   rows: string[][],
   meta: { mesKey: string; hojaOrigen?: string }
 ): VirtualExpenseItem[] {
   if (!rows || rows.length === 0) return [];
+  const hojaOrigen = meta.hojaOrigen || contableTabNameForMonth(meta.mesKey);
 
+  // 1. Detectar si es planilla estructurada con columna explícita de Monto/Importe
   let headerRow = -1;
   let colFecha = -1;
   let colProv = -1;
@@ -123,22 +128,88 @@ export function parseGastosVirtualesGrid(
         hits++;
       } else if (
         colMonto === -1 &&
-        /(monto|importe|salida|egreso|debito|total|valor|pago)/.test(k)
+        /^(monto|importe|salida|egreso|debito|valor|importe total|monto total)$/.test(k)
       ) {
         colMonto = c;
         hits++;
       }
     }
-    if (hits >= 2) {
+    if (hits >= 2 && colMonto >= 0) {
       headerRow = r;
       break;
     }
-    // Reset si esta fila no era cabecera
     colFecha = colProv = colBilletera = colCat = colDesc = colMonto = -1;
   }
 
-  // Fallback de columnas si no hubo cabecera estándar
+  // 2. Si NO tiene columna explícita de Monto, verificar formato "Facturación Digital"
+  //    (columnas por cuenta/billetera + fila TOTAL al pie con los totales consolidados)
   if (headerRow === -1) {
+    let totalRowIdx = -1;
+    for (let r = rows.length - 1; r >= 1; r--) {
+      const row = rows[r] || [];
+      const hasTotalLabel = row.some((c) => /^total(es)?$/i.test(norm(c)));
+      if (hasTotalLabel) {
+        totalRowIdx = r;
+        break;
+      }
+    }
+
+    if (totalRowIdx >= 1) {
+      // Buscar fila de nombres de cuentas/billeteras (primera fila con >= 2 encabezados de texto)
+      let namesRowIdx = 0;
+      for (let r = 0; r < Math.min(totalRowIdx, 6); r++) {
+        const nonEmpty = (rows[r] || []).filter((c) => norm(c).length >= 2).length;
+        if (nonEmpty >= 2) {
+          namesRowIdx = r;
+          break;
+        }
+      }
+
+      const headerCells = rows[namesRowIdx] || [];
+      const totalCells = rows[totalRowIdx] || [];
+      const [y, m] = meta.mesKey.split("-").map(Number);
+      const lastDay = y && m ? new Date(Date.UTC(y, m, 0)).getUTCDate() : 28;
+      const closeDate = `${meta.mesKey}-${String(lastDay).padStart(2, "0")}`;
+
+      const matrixTotals: VirtualExpenseItem[] = [];
+      for (let c = 0; c < totalCells.length; c++) {
+        const amount = parseBalanceCurrency(totalCells[c]);
+        if (amount === null || amount <= 0) continue;
+        const rawColName =
+          norm(headerCells[c]) ||
+          norm(rows[namesRowIdx + 1]?.[c]) ||
+          `Cuenta Virtual ${matrixTotals.length + 1}`;
+        if (/^fecha$/i.test(rawColName)) continue;
+
+        const billetera = detectWalletName(rawColName);
+        const hash = sha1Hash(
+          "vexp-total",
+          meta.mesKey,
+          c,
+          normKey(billetera),
+          amount
+        );
+        matrixTotals.push({
+          hash,
+          mes_key: meta.mesKey,
+          fecha: closeDate,
+          proveedor: `Total Mensual ${billetera}`,
+          proveedor_key: normProvider(billetera),
+          billetera,
+          categoria: "Gastos Virtuales (Total Mensual)",
+          descripcion: `Total consolidado fila ${totalRowIdx + 1} (${rawColName})`,
+          monto: round(amount, 2),
+          hoja_origen: hojaOrigen,
+          fila_origen: totalRowIdx + 1,
+        });
+      }
+
+      if (matrixTotals.length > 0) {
+        return matrixTotals;
+      }
+    }
+
+    // Fallback de columnas estándar si no hubo fila TOTAL matricial
     headerRow = 0;
     colFecha = 0;
     colProv = 1;
@@ -146,6 +217,7 @@ export function parseGastosVirtualesGrid(
     colCat = 3;
     colMonto = 4;
   }
+
   if (colProv === -1 && colDesc >= 0) {
     colProv = colDesc;
     colDesc = -1;
@@ -154,7 +226,6 @@ export function parseGastosVirtualesGrid(
   const out: VirtualExpenseItem[] = [];
   let lastFecha = "";
   const [defaultYear] = meta.mesKey.split("-");
-  const hojaOrigen = meta.hojaOrigen || contableTabNameForMonth(meta.mesKey);
 
   for (let r = headerRow + 1; r < rows.length; r++) {
     const row = rows[r] || [];

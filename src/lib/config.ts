@@ -63,12 +63,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   sheet_contable_gid: 1313414032,
   sheet_contable_url:
     "https://docs.google.com/spreadsheets/d/1gNitzY7n44UYr1FP-RFpIPchRT4A1oSh/edit?gid=1313414032#gid=1313414032",
-  sheet_balance_id: "",
-  sheet_balance_gid: 0,
-  sheet_balance_url: "",
-  sheet_virtual_id: "",
-  sheet_virtual_gid: 0,
-  sheet_virtual_url: "",
+  sheet_balance_id: "1LpzUOCBBuylvPr7_RWlQJU7WFF33DbMdzmeD6KPucPA",
+  sheet_balance_gid: 776146408,
+  sheet_balance_url:
+    "https://docs.google.com/spreadsheets/d/1LpzUOCBBuylvPr7_RWlQJU7WFF33DbMdzmeD6KPucPA/edit?gid=776146408#gid=776146408",
+  sheet_virtual_id: "1jmEUKNRsnnGv5UOCx72ZxS1f6KuUcR4wUopRo8HBBH8",
+  sheet_virtual_gid: 592504681,
+  sheet_virtual_url:
+    "https://docs.google.com/spreadsheets/d/1jmEUKNRsnnGv5UOCx72ZxS1f6KuUcR4wUopRo8HBBH8/edit?gid=592504681#gid=592504681",
   fudo_sync_hours_arg: ["02:00", "16:00"],
   google_api_key: "",
   apps_script_webhook_url: "",

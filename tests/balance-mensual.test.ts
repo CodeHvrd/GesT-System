@@ -7,6 +7,7 @@ import {
 } from "../src/lib/sheets/balance-mensual";
 import { GET as getBalanceApi, POST as postBalanceApi } from "../src/app/api/balance-mensual/route";
 import { GET as getVirtualApi, POST as postVirtualApi } from "../src/app/api/gastos-virtuales/route";
+import { parseGastosVirtualesGrid } from "../src/lib/sheets/gastos-virtuales";
 import { buildMonthReport, buildWeekReport } from "../src/lib/analytics/local-analytics";
 import { crossCheckContableWithFudo, parseContableRows } from "../src/lib/sheets/contable";
 
@@ -221,5 +222,25 @@ describe("Balance Mensual parser, categorization & Contable provider grouping", 
     expect(mo.gastos_fudo_total).toBe(260662);
     expect(mo.gastos_virtuales_total).toBe(525450);
     expect(mo.gastos_total).toBe(786112);
+  });
+
+  it("extracts the 3 bottom account totals from Facturación Digital matrix format", () => {
+    const matrixCsv = `Fecha,Mercado Pago,Banco Galicia,Banco Macro
+01/11/2026,"Luz 50k + Gas 30k","Proveedor A + Proveedor B",""
+02/11/2026,"Varios","Alquiler","Impuestos"
+TOTAL,"$1,250,000.00","$2,840,500.50","$610,000.00"`;
+
+    const parsed = parseGastosVirtualesGrid(parseCsv(matrixCsv), {
+      mesKey: "2026-11",
+      hojaOrigen: "NOVIEMBRE 26",
+    });
+
+    expect(parsed.length).toBe(3);
+    expect(parsed[0].billetera).toBe("Mercado Pago");
+    expect(parsed[0].monto).toBe(1250000);
+    expect(parsed[1].billetera).toBe("Banco Galicia");
+    expect(parsed[1].monto).toBe(2840500.5);
+    expect(parsed[2].billetera).toBe("Banco Macro");
+    expect(parsed[2].monto).toBe(610000);
   });
 });

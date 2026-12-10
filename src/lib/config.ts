@@ -30,6 +30,9 @@ export interface AppConfig {
   sheet_balance_id: string;
   sheet_balance_gid: number;
   sheet_balance_url: string;
+  sheet_virtual_id: string;
+  sheet_virtual_gid: number;
+  sheet_virtual_url: string;
   fudo_sync_hours_arg: string[];
   last_scheduled_sync_slot?: string;
   last_sync_at?: string;
@@ -63,6 +66,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   sheet_balance_id: "",
   sheet_balance_gid: 0,
   sheet_balance_url: "",
+  sheet_virtual_id: "",
+  sheet_virtual_gid: 0,
+  sheet_virtual_url: "",
   fudo_sync_hours_arg: ["02:00", "16:00"],
   google_api_key: "",
   apps_script_webhook_url: "",
@@ -175,6 +181,10 @@ export function loadConfig(customPath: string = CONFIG_PATH): AppConfig {
       const dbBal = getSetting("sheet_balance_url");
       if (dbBal) cfg.sheet_balance_url = dbBal.trim();
     }
+    if (!cfg.sheet_virtual_url) {
+      const dbVirt = getSetting("sheet_virtual_url");
+      if (dbVirt) cfg.sheet_virtual_url = dbVirt.trim();
+    }
   } catch {
     // ignore
   }
@@ -189,11 +199,17 @@ export function loadConfig(customPath: string = CONFIG_PATH): AppConfig {
   if (!cfg.sheet_balance_url && process.env.BALANCE_MENSUAL_SHEET_URL) {
     cfg.sheet_balance_url = process.env.BALANCE_MENSUAL_SHEET_URL.trim();
   }
+  if (!cfg.sheet_virtual_url && process.env.GASTOS_VIRTUALES_SHEET_URL) {
+    cfg.sheet_virtual_url = process.env.GASTOS_VIRTUALES_SHEET_URL.trim();
+  }
   if (cfg.sheet_url && !cfg.sheet_id) {
     cfg.sheet_id = sheetIdFromUrl(cfg.sheet_url);
   }
   if (cfg.sheet_balance_url && !cfg.sheet_balance_id) {
     cfg.sheet_balance_id = sheetIdFromUrl(cfg.sheet_balance_url);
+  }
+  if (cfg.sheet_virtual_url && !cfg.sheet_virtual_id) {
+    cfg.sheet_virtual_id = sheetIdFromUrl(cfg.sheet_virtual_url);
   }
   return cfg;
 }
@@ -219,6 +235,13 @@ export function saveConfig(
   } else if (next.sheet_balance_id) {
     next.sheet_balance_id = sheetIdFromUrl(next.sheet_balance_id);
   }
+  if (next.sheet_virtual_url) {
+    next.sheet_virtual_id = sheetIdFromUrl(next.sheet_virtual_url);
+    const gm = /[?&#]gid=(\d+)/.exec(next.sheet_virtual_url);
+    if (gm) next.sheet_virtual_gid = Number(gm[1]);
+  } else if (next.sheet_virtual_id) {
+    next.sheet_virtual_id = sheetIdFromUrl(next.sheet_virtual_id);
+  }
 
   // Escribir en config.json
   try {
@@ -237,6 +260,9 @@ export function saveConfig(
     }
     if (next.sheet_balance_url !== undefined) {
       setSetting("sheet_balance_url", next.sheet_balance_url || "");
+    }
+    if (next.sheet_virtual_url !== undefined) {
+      setSetting("sheet_virtual_url", next.sheet_virtual_url || "");
     }
   } catch {
     // ignore

@@ -143,6 +143,24 @@ export async function ensurePgSchema(): Promise<void> {
         payload        JSONB NOT NULL,
         actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+
+      CREATE TABLE IF NOT EXISTS virtual_expenses (
+        id             BIGSERIAL PRIMARY KEY,
+        hash           TEXT UNIQUE,
+        mes_key        TEXT NOT NULL,
+        fecha          DATE NOT NULL,
+        proveedor      TEXT NOT NULL DEFAULT '',
+        proveedor_key  TEXT NOT NULL DEFAULT '',
+        billetera      TEXT NOT NULL DEFAULT 'Billetera / Banco',
+        categoria      TEXT NOT NULL DEFAULT 'Gasto Virtual',
+        descripcion    TEXT NOT NULL DEFAULT '',
+        monto          NUMERIC(14,2) NOT NULL DEFAULT 0,
+        hoja_origen    TEXT NOT NULL DEFAULT '',
+        fila_origen    INTEGER DEFAULT 0,
+        actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS ix_pg_vexp_mes ON virtual_expenses(mes_key);
+      CREATE INDEX IF NOT EXISTS ix_pg_vexp_fecha ON virtual_expenses(fecha);
     `);
     pgSchemaEnsured = true;
   }).catch((err) => {

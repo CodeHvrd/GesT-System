@@ -38,94 +38,120 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
       return;
     }
 
-    // 1. Traer ventas agregadas por fecha + categoría + producto desde Neon
-    const pgSalesRows = await pgQueryAll<{
-      fecha: string;
-      categoria: string;
-      producto: string;
-      channel: string;
-      cant: number;
-      ing: number;
-      cos: number;
-    }>(`
-      SELECT s.business_date::text AS fecha,
-             COALESCE(c.name, 'Sin categoría') AS categoria,
-             COALESCE(p.name, 'Producto') AS producto,
-             COALESCE(s.channel, 'salon') AS channel,
-             SUM(si.quantity)::float AS cant,
-             SUM(si.line_total)::float AS ing,
-             SUM(
-               CASE
-                 WHEN COALESCE(si.line_cost, 0) > 0
-                      AND (
-                        COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
-                        OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
-                      )
-                   THEN si.line_cost
-                 WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
-                   THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
-                 ELSE COALESCE(si.line_cost, 0)
-               END
-             )::float AS cos
-      FROM sales s
-      JOIN sale_items si ON si.sale_id = s.id
-      LEFT JOIN products p ON p.id = si.product_id
-      LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
-      LEFT JOIN product_categories c ON c.id = p.category_id
-      WHERE s.state = 'CLOSED' AND si.canceled = false
-      GROUP BY 1, 2, 3, 4
-      ORDER BY 1 DESC
-      LIMIT 6000
-    `);
-
-    // 2. Traer gastos de Neon (expenses + external_expenses)
-    const pgExpensesRows = await pgQueryAll<{
-      id: string;
-      source: string;
-      fecha: string;
-      categoria: string;
-      proveedor: string;
-      descripcion: string;
-      monto: number;
-    }>(`
-      SELECT COALESCE(e.external_id, e.id::text) AS id,
-             COALESCE(e.source, 'fudo') AS source,
-             e.expense_date::text AS fecha,
-             COALESCE(e.category_name, 'Mercadería') AS categoria,
-             COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
-             COALESCE(e.description, '') AS descripcion,
-             COALESCE(e.amount, 0)::float AS monto
-      FROM expenses e
-      LEFT JOIN providers p ON p.id = e.provider_id
-      ORDER BY e.expense_date DESC
-      LIMIT 4000
-    `);
-
-    let pgExtRows: Array<{
-      id: number;
-      fecha: string;
-      categoria: string;
-      proveedor: string;
-      descripcion: string;
-      monto: number;
-      es_fijo: boolean;
-    }> = [];
-    try {
-      pgExtRows = await pgQueryAll(`
-        SELECT id,
-               COALESCE(expense_date::text, start_date::text, CURRENT_DATE::text) AS fecha,
-               CASE WHEN kind = 'fijo' THEN 'Caja Grande (Fijo)' ELSE 'Caja Principal / Externo' END AS categoria,
-               name AS proveedor,
-               COALESCE(frequency, '') AS descripcion,
-               amount::float AS monto,
-               (kind = 'fijo') AS es_fijo
-        FROM external_expenses
-        ORDER BY id DESC
-        LIMIT 1000
-      `);
-    } catch {
-      // ignore if schema differs
-    }
+    // 1..5. Traer ventas, gastos, externos, gastos virtuales y balance mensual EN PARALELO desde Neon
+    const [pgSalesRows, pgExpensesRows, pgExtRows, pgVirtualRows, pgBalanceRows] =
+      await Promise.all([
+        pgQueryAll<{
+          fecha: string;
+          categoria: string;
+          producto: string;
+          channel: string;
+          cant: number;
+          ing: number;
+          cos: number;
+        }>(`
+          SELECT s.business_date::text AS fecha,
+                 COALESCE(c.name, 'Sin categoría') AS categoria,
+                 COALESCE(p.name, 'Producto') AS producto,
+                 COALESCE(s.channel, 'salon') AS channel,
+                 SUM(si.quantity)::float AS cant,
+                 SUM(si.line_total)::float AS ing,
+                 SUM(
+                   CASE
+                     WHEN COALESCE(si.line_cost, 0) > 0
+                          AND (
+                            COALESCE(NULLIF(p.cost, 0), pco.cost, 0) = 0
+                            OR COALESCE(si.unit_cost, 0) >= COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * 0.25
+                          )
+                       THEN si.line_cost
+                     WHEN COALESCE(NULLIF(p.cost, 0), pco.cost, 0) > 0
+                       THEN ROUND((COALESCE(NULLIF(p.cost, 0), pco.cost, 0) * si.quantity)::numeric, 2)
+                     ELSE COALESCE(si.line_cost, 0)
+                   END
+                 )::float AS cos
+          FROM sales s
+          JOIN sale_items si ON si.sale_id = s.id
+          LEFT JOIN products p ON p.id = si.product_id
+          LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
+          LEFT JOIN product_categories c ON c.id = p.category_id
+          WHERE s.state = 'CLOSED' AND si.canceled = false
+          GROUP BY 1, 2, 3, 4
+          ORDER BY 1 DESC
+          LIMIT 6000
+        `),
+        pgQueryAll<{
+          id: string;
+          source: string;
+          fecha: string;
+          categoria: string;
+          proveedor: string;
+          descripcion: string;
+          monto: number;
+        }>(`
+          SELECT COALESCE(e.external_id, e.id::text) AS id,
+                 COALESCE(e.source, 'fudo') AS source,
+                 e.expense_date::text AS fecha,
+                 COALESCE(e.category_name, 'Mercadería') AS categoria,
+                 COALESCE(p.name, NULLIF(e.description, ''), 'Sin proveedor') AS proveedor,
+                 COALESCE(e.description, '') AS descripcion,
+                 COALESCE(e.amount, 0)::float AS monto
+          FROM expenses e
+          LEFT JOIN providers p ON p.id = e.provider_id
+          ORDER BY e.expense_date DESC
+          LIMIT 4000
+        `),
+        pgQueryAll<{
+          id: number;
+          fecha: string;
+          categoria: string;
+          proveedor: string;
+          descripcion: string;
+          monto: number;
+          es_fijo: boolean;
+        }>(`
+          SELECT id,
+                 COALESCE(expense_date::text, start_date::text, CURRENT_DATE::text) AS fecha,
+                 CASE WHEN kind = 'fijo' THEN 'Caja Grande (Fijo)' ELSE 'Caja Principal / Externo' END AS categoria,
+                 name AS proveedor,
+                 COALESCE(frequency, '') AS descripcion,
+                 amount::float AS monto,
+                 (kind = 'fijo') AS es_fijo
+          FROM external_expenses
+          ORDER BY id DESC
+          LIMIT 1000
+        `).catch(() => []),
+        pgQueryAll<{
+          hash: string;
+          mes_key: string;
+          fecha: string;
+          proveedor: string;
+          proveedor_key: string;
+          billetera: string;
+          categoria: string;
+          descripcion: string;
+          monto: number;
+          hoja_origen: string;
+          fila_origen: number;
+        }>(`
+          SELECT hash, mes_key, to_char(fecha, 'YYYY-MM-DD') AS fecha,
+                 proveedor, proveedor_key, billetera, categoria, descripcion,
+                 COALESCE(monto, 0)::float AS monto, hoja_origen, fila_origen
+          FROM virtual_expenses
+          ORDER BY fecha DESC
+          LIMIT 3000
+        `).catch(() => []),
+        pgQueryAll<{
+          mes_key: string;
+          hoja_nombre: string;
+          sheet_url: string;
+          payload: unknown;
+        }>(`
+          SELECT mes_key, hoja_nombre, sheet_url, payload
+          FROM balance_mensual_snapshots
+          ORDER BY mes_key DESC
+          LIMIT 24
+        `).catch(() => []),
+      ]);
 
     runTransaction(() => {
       if (pgSalesRows.length > 0) {
@@ -252,6 +278,44 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
               monto,
               `pg:ext:${ext.id}`,
             ]
+          );
+        }
+      }
+
+      if (pgVirtualRows.length > 0) {
+        executeSql("DELETE FROM virtual_expenses");
+        for (const v of pgVirtualRows) {
+          executeSql(
+            `INSERT OR REPLACE INTO virtual_expenses (
+               hash, mes_key, fecha, proveedor, proveedor_key, billetera,
+               categoria, descripcion, monto, hoja_origen, fila_origen, actualizado_en
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+            [
+              v.hash,
+              v.mes_key,
+              v.fecha,
+              v.proveedor,
+              v.proveedor_key,
+              v.billetera,
+              v.categoria,
+              v.descripcion,
+              v.monto,
+              v.hoja_origen,
+              v.fila_origen,
+            ]
+          );
+        }
+      }
+
+      if (pgBalanceRows.length > 0) {
+        for (const b of pgBalanceRows) {
+          const payloadStr =
+            typeof b.payload === "string" ? b.payload : JSON.stringify(b.payload);
+          executeSql(
+            `INSERT OR REPLACE INTO balance_mensual_snapshots (
+               mes_key, hoja_nombre, sheet_url, payload, actualizado_en
+             ) VALUES (?, ?, ?, ?, datetime('now'))`,
+            [b.mes_key, b.hoja_nombre || "", b.sheet_url || "", payloadStr]
           );
         }
       }

@@ -361,26 +361,110 @@ export function expensesRange(
     );
   }
 
+  // Asegurar que cualquier gasto de fudo_expenses que no esté ya en expenses (por fuente pg:fudo:...)
+  // se incluya automáticamente en el cierre semanal y mensual.
+  const existingFudoIds = new Set<string>();
+  for (const r of rows) {
+    const f = String(r.fuente || "");
+    if (f.startsWith("pg:fudo:")) existingFudoIds.add(f.slice("pg:fudo:".length));
+  }
+  const fudoLocalRows =
+    start && end
+      ? queryAll<Record<string, unknown>>(
+          `SELECT * FROM fudo_expenses
+           WHERE fecha BETWEEN ? AND ? AND estado != 'canceled'
+           ORDER BY fecha DESC, id DESC`,
+          [start, end]
+        )
+      : [];
+
+  const combinedRows: Array<Record<string, unknown>> = [...rows];
+  for (const fr of fudoLocalRows) {
+    const extId = String(fr.external_id || fr.id || "");
+    if (extId && existingFudoIds.has(extId)) continue;
+    combinedRows.push({
+      id: `fudo-${extId}`,
+      fecha: fr.fecha,
+      mes_key: String(fr.fecha || "").slice(0, 7),
+      categoria: fr.categoria || "Compras y proveedores",
+      categoria_key: normKey(fr.categoria || "compras y proveedores"),
+      proveedor: fr.proveedor || "Sin proveedor",
+      proveedor_key: fr.proveedor_key || normProvider(fr.proveedor),
+      descripcion: fr.descripcion || "",
+      monto: Number(fr.monto || 0),
+      medio_pago: fr.medio_pago || "Efectivo / Fudo",
+      fuente: `fudo:${extId}`,
+    });
+  }
+
+  // Incluir Gastos Virtuales (billeteras y bancos) del período
+  const virtualRows =
+    monthKeyFilter
+      ? queryAll<Record<string, unknown>>(
+          `SELECT * FROM virtual_expenses
+           WHERE mes_key = ? OR fecha BETWEEN ? AND ?
+           ORDER BY fecha DESC, id DESC`,
+          [monthKeyFilter, start, end]
+        )
+      : start && end
+        ? queryAll<Record<string, unknown>>(
+            `SELECT * FROM virtual_expenses
+             WHERE fecha BETWEEN ? AND ?
+             ORDER BY fecha DESC, id DESC`,
+            [start, end]
+          )
+        : [];
+
   let total = 0;
   let fijos = 0;
   let reposicion = 0;
+  let fudoTotal = 0;
+  let virtualTotal = 0;
+  const fudoItems: Array<Record<string, unknown>> = [];
   const byCatMap = new Map<string, { categoria: string; monto: number; items: number; fijo: boolean }>();
   const byProvMap = new Map<string, { proveedor: string; monto: number; items: number }>();
   const byPayMap = new Map<string, { medio_pago: string; monto: number; items: number }>();
+  const byWalletMap = new Map<string, { billetera: string; monto: number; items: number }>();
 
-  for (const r of rows) {
+  const processRow = (
+    r: Record<string, unknown>,
+    sourceKind: "fudo" | "virtual" | "other"
+  ) => {
     const monto = Number(r.monto || 0);
+    if (monto <= 0) return;
     const cat = String(r.categoria || "Sin categoría");
     const catK = String(r.categoria_key || normKey(cat));
     const prov = String(r.proveedor || "Sin proveedor");
     const provK = String(r.proveedor_key || normProvider(prov));
-    const pay = String(r.medio_pago || "Sin especificar");
+    const pay = String(
+      sourceKind === "virtual"
+        ? r.billetera || "Billetera / Banco"
+        : r.medio_pago || "Sin especificar"
+    );
     const payK = normKey(pay);
     const fijo = isFixedCategory(cat);
 
     total += monto;
     if (fijo) fijos += monto;
     else reposicion += monto;
+
+    if (sourceKind === "fudo") {
+      fudoTotal += monto;
+      fudoItems.push({
+        fecha: String(r.fecha || ""),
+        proveedor: prov,
+        categoria: cat,
+        descripcion: String(r.descripcion || ""),
+        monto: round(monto),
+      });
+    } else if (sourceKind === "virtual") {
+      virtualTotal += monto;
+      const wKey = normKey(pay);
+      const wEntry = byWalletMap.get(wKey) || { billetera: pay, monto: 0, items: 0 };
+      wEntry.monto += monto;
+      wEntry.items += 1;
+      byWalletMap.set(wKey, wEntry);
+    }
 
     const cEntry = byCatMap.get(catK) || { categoria: cat, monto: 0, items: 0, fijo };
     cEntry.monto += monto;
@@ -396,6 +480,15 @@ export function expensesRange(
     mEntry.monto += monto;
     mEntry.items += 1;
     byPayMap.set(payK, mEntry);
+  };
+
+  for (const r of combinedRows) {
+    const fuente = String(r.fuente || "");
+    const isFudo = fuente.startsWith("pg:fudo:") || fuente.startsWith("fudo:");
+    processRow(r, isFudo ? "fudo" : "other");
+  }
+  for (const vr of virtualRows) {
+    processRow(vr, "virtual");
   }
 
   const por_categoria = Array.from(byCatMap.values())
@@ -422,15 +515,30 @@ export function expensesRange(
       pct: round(safeDiv(x.monto, total), 4),
     }));
 
+  const virtual_por_billetera = Array.from(byWalletMap.values())
+    .sort((a, b) => b.monto - a.monto)
+    .map((x) => ({
+      ...x,
+      monto: round(x.monto),
+      pct: round(safeDiv(x.monto, virtualTotal), 4),
+    }));
+
   return {
     total: round(total),
     fijos: round(fijos),
     reposicion: round(reposicion),
-    items: rows.length,
+    fudo_total: round(fudoTotal),
+    fudo_count: fudoItems.length,
+    fudo_items: fudoItems.slice(0, 120),
+    virtual_total: round(virtualTotal),
+    virtual_count: virtualRows.length,
+    virtual_por_billetera,
+    virtual_items: virtualRows.slice(0, 120),
+    items: combinedRows.length + virtualRows.length,
     por_categoria,
     por_proveedor,
     por_medio_pago,
-    ultimos: rows.slice(0, 50),
+    ultimos: combinedRows.slice(0, 50),
   };
 }
 
@@ -887,8 +995,16 @@ export function buildWeekReport(wk?: string) {
     categorias,
     max_cmv_categoria: maxCmvCategoria,
     gastos_fudo: {
-      total: round(cur.gastos_reposicion),
+      total: round(cur.expenses?.fudo_total || cur.gastos_reposicion),
+      count: cur.expenses?.fudo_count || 0,
       items: fudoExpenses,
+      comprobantes: cur.expenses?.fudo_items || [],
+    },
+    gastos_virtuales: {
+      total: round(cur.expenses?.virtual_total || 0),
+      count: cur.expenses?.virtual_count || 0,
+      por_billetera: cur.expenses?.virtual_por_billetera || [],
+      items: cur.expenses?.virtual_items || [],
     },
     top_productos: topProductos,
     top_rentables: topRentables,
@@ -1008,6 +1124,19 @@ export function monthTotals(mk: string) {
   const gananciaNeta = gan - exp.fijos;
   const gananciaCaja = ing - gastosTotal;
 
+  let balanceMensual: Record<string, unknown> | null = null;
+  try {
+    const bRow = queryOne<{ payload: string }>(
+      "SELECT payload FROM balance_mensual_snapshots WHERE mes_key = ?",
+      [mk]
+    );
+    if (bRow?.payload) {
+      balanceMensual = JSON.parse(bRow.payload) as Record<string, unknown>;
+    }
+  } catch {
+    balanceMensual = null;
+  }
+
   return {
     mes_key: mk,
     label: monthLabel(mk),
@@ -1022,6 +1151,8 @@ export function monthTotals(mk: string) {
     gastos_total: round(gastosTotal),
     gastos_reposicion: round(exp.reposicion),
     gastos_fijos: round(exp.fijos),
+    gastos_fudo_total: round(exp.fudo_total),
+    gastos_virtuales_total: round(exp.virtual_total),
     ganancia_neta: round(gananciaNeta),
     margen_neto_pct: round(safeDiv(gananciaNeta, ing), 4),
     ganancia_caja: round(gananciaCaja),
@@ -1029,6 +1160,7 @@ export function monthTotals(mk: string) {
     semanas: weeks,
     categorias: cats,
     gastos: exp,
+    balance_mensual: balanceMensual,
     historial_mensual: mh || null,
   };
 }

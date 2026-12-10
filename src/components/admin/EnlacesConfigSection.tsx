@@ -295,6 +295,19 @@ export function EnlacesConfigSection({
 
               <div className="space-y-1">
                 <label className="text-xs font-medium">
+                  URL Gastos Virtuales (Billeteras y Bancos)
+                </label>
+                <Input
+                  value={config.sheet_virtual_url || ""}
+                  onChange={(e) =>
+                    setConfig({ ...config, sheet_virtual_url: e.target.value })
+                  }
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium">
                   Meta CMV General (ej. 0.35 = 35%)
                 </label>
                 <Input

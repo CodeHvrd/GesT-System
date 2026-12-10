@@ -1,0 +1,498 @@
+/**
+ * Parser, almacenamiento (Neon + SQLite) y reportes para la planilla de
+ * "Gastos Virtuales" (billeteras digitales y bancos: Mercado Pago, Galicia,
+ * Santander, Brubank, Transferencias, Débito/Crédito, etc.).
+ */
+
+import { loadConfig, saveConfig, sheetIdFromUrl } from "@/lib/config";
+import { parseCsv, sha1Hash } from "@/lib/sheets/sync";
+import { contableTabNameForMonth } from "@/lib/sheets/contable";
+import { parseBalanceCurrency } from "@/lib/sheets/balance-mensual";
+import { executeSql, queryAll, runTransaction } from "@/lib/db/local-db";
+import {
+  ensurePgSchema,
+  hasPostgresUrl,
+  pgQueryAll,
+  withPg,
+} from "@/lib/db/pg-db";
+import { norm, normKey, normProvider, round, safeDiv } from "@/lib/format";
+import { parseDate, todayArgIso } from "@/lib/dates";
+import { markDatabaseUpdated } from "@/lib/cache";
+
+export interface VirtualExpenseItem {
+  id?: number;
+  hash: string;
+  mes_key: string;
+  fecha: string;
+  proveedor: string;
+  proveedor_key: string;
+  billetera: string;
+  categoria: string;
+  descripcion: string;
+  monto: number;
+  hoja_origen: string;
+  fila_origen: number;
+}
+
+export interface VirtualExpensesSummary {
+  configured_url: string;
+  mes_key: string;
+  total: number;
+  count: number;
+  por_billetera: Array<{ billetera: string; monto: number; items: number; pct: number }>;
+  por_categoria: Array<{ categoria: string; monto: number; items: number; pct: number }>;
+  items: VirtualExpenseItem[];
+}
+
+function detectWalletName(text: string): string {
+  const k = normKey(text);
+  if (k.includes("mercado") || k.includes("mp")) return "Mercado Pago";
+  if (k.includes("galicia")) return "Banco Galicia";
+  if (k.includes("santander")) return "Banco Santander";
+  if (k.includes("macro")) return "Banco Macro";
+  if (k.includes("nacion") || k.includes("bna")) return "Banco Nación";
+  if (k.includes("provincia") || k.includes("cuenta dni") || k.includes("dni")) return "Banco Provincia / Cuenta DNI";
+  if (k.includes("bbva") || k.includes("frances")) return "BBVA";
+  if (k.includes("icbc")) return "ICBC";
+  if (k.includes("brubank")) return "Brubank";
+  if (k.includes("uala")) return "Ualá";
+  if (k.includes("naranja")) return "Naranja X";
+  if (k.includes("modo")) return "MODO";
+  if (k.includes("transf")) return "Transferencia Bancaria";
+  if (k.includes("debito") || k.includes("credito") || k.includes("tarjeta")) return "Tarjeta / Débito";
+  return norm(text) || "Billetera / Banco";
+}
+
+function inferVirtualCategory(text: string): string {
+  const k = normKey(text);
+  if (/\b(alquiler|expensa|inmobiliaria)\b/.test(k)) return "Alquiler e Inmueble";
+  if (/\b(edea|luz|osse|agua|camuzzi|gas|internet|wifi|movistar|fibertel|claro)\b/.test(k)) return "Servicios";
+  if (/\b(afip|arca|vep|arba|impuesto|iibb|monotributo|uthgra)\b/.test(k)) return "Impuestos y Cargas";
+  if (/\b(sueldo|adelanto|quincena|jornal|personal)\b/.test(k)) return "Sueldos y Personal";
+  if (/\b(fudo|sistema|ads|google|meta|marketing|cm|disney)\b/.test(k)) return "Software y Marketing";
+  if (/\b(delivery|flete|envio|cadete)\b/.test(k)) return "Logística / Delivery";
+  return "Proveedores / Compras Virtuales";
+}
+
+/**
+ * Parsea cualquier hoja de Gastos Virtuales detectando columnas por encabezado.
+ */
+export function parseGastosVirtualesGrid(
+  rows: string[][],
+  meta: { mesKey: string; hojaOrigen?: string }
+): VirtualExpenseItem[] {
+  if (!rows || rows.length === 0) return [];
+
+  let headerRow = -1;
+  let colFecha = -1;
+  let colProv = -1;
+  let colBilletera = -1;
+  let colCat = -1;
+  let colDesc = -1;
+  let colMonto = -1;
+
+  for (let r = 0; r < Math.min(rows.length, 10); r++) {
+    const row = rows[r] || [];
+    let hits = 0;
+    for (let c = 0; c < row.length; c++) {
+      const k = normKey(row[c]);
+      if (!k) continue;
+      if (colFecha === -1 && /^(fecha|dia|date)$/.test(k)) {
+        colFecha = c;
+        hits++;
+      } else if (
+        colBilletera === -1 &&
+        /(billetera|banco|cuenta|medio|origen|plataforma|wallet)/.test(k)
+      ) {
+        colBilletera = c;
+        hits++;
+      } else if (
+        colProv === -1 &&
+        /(proveedor|destinatario|beneficiario|comercio|concepto|titular|nombre)/.test(k)
+      ) {
+        colProv = c;
+        hits++;
+      } else if (colCat === -1 && /(categoria|rubro|tipo|clasificacion)/.test(k)) {
+        colCat = c;
+        hits++;
+      } else if (
+        colDesc === -1 &&
+        /(descripcion|detalle|observacion|nota|aclaracion|comprobante|motivo)/.test(k)
+      ) {
+        colDesc = c;
+        hits++;
+      } else if (
+        colMonto === -1 &&
+        /(monto|importe|salida|egreso|debito|total|valor|pago)/.test(k)
+      ) {
+        colMonto = c;
+        hits++;
+      }
+    }
+    if (hits >= 2) {
+      headerRow = r;
+      break;
+    }
+    // Reset si esta fila no era cabecera
+    colFecha = colProv = colBilletera = colCat = colDesc = colMonto = -1;
+  }
+
+  // Fallback de columnas si no hubo cabecera estándar
+  if (headerRow === -1) {
+    headerRow = 0;
+    colFecha = 0;
+    colProv = 1;
+    colBilletera = 2;
+    colCat = 3;
+    colMonto = 4;
+  }
+  if (colProv === -1 && colDesc >= 0) {
+    colProv = colDesc;
+    colDesc = -1;
+  }
+
+  const out: VirtualExpenseItem[] = [];
+  let lastFecha = "";
+  const [defaultYear] = meta.mesKey.split("-");
+  const hojaOrigen = meta.hojaOrigen || contableTabNameForMonth(meta.mesKey);
+
+  for (let r = headerRow + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const rawCells = row.map((v) => norm(v));
+    if (rawCells.every((v) => !v)) continue;
+
+    // Ignorar filas de totales al pie
+    const firstNonEmpty = rawCells.find((v) => v) || "";
+    if (/^total\b/i.test(firstNonEmpty)) continue;
+
+    const rawFecha = colFecha >= 0 ? rawCells[colFecha] : "";
+    let fecha = parseDate(rawFecha);
+    if (!fecha && rawFecha && /^\d{1,2}[\/.-]\d{1,2}$/.test(rawFecha)) {
+      fecha = parseDate(`${rawFecha}/${defaultYear}`);
+    }
+    if (fecha) lastFecha = fecha;
+    else fecha = lastFecha || `${meta.mesKey}-01`;
+
+    // Determinar monto: columna detectada o última celda monetaria válida de la fila
+    let monto: number | null =
+      colMonto >= 0 ? parseBalanceCurrency(row[colMonto]) : null;
+    if (monto === null || monto <= 0) {
+      for (let c = row.length - 1; c >= 0; c--) {
+        if (c === colFecha) continue;
+        const cand = parseBalanceCurrency(row[c]);
+        if (cand !== null && cand > 0) {
+          monto = cand;
+          break;
+        }
+      }
+    }
+    if (monto === null || monto <= 0) continue;
+
+    const proveedor =
+      (colProv >= 0 ? rawCells[colProv] : "") ||
+      (colDesc >= 0 ? rawCells[colDesc] : "") ||
+      "Gasto Virtual";
+    const billeteraRaw = colBilletera >= 0 ? rawCells[colBilletera] : "";
+    const billetera = detectWalletName(
+      billeteraRaw || `${proveedor} ${colDesc >= 0 ? rawCells[colDesc] : ""}`
+    );
+    const desc = colDesc >= 0 ? rawCells[colDesc] : "";
+    const catRaw = colCat >= 0 ? rawCells[colCat] : "";
+    const categoria = catRaw || inferVirtualCategory(`${proveedor} ${desc}`);
+    const rowMesKey = fecha.slice(0, 7) || meta.mesKey;
+
+    const hash = sha1Hash(
+      "vexp",
+      rowMesKey,
+      r + 1,
+      fecha,
+      normProvider(proveedor),
+      normKey(billetera),
+      monto
+    );
+
+    out.push({
+      hash,
+      mes_key: rowMesKey,
+      fecha,
+      proveedor,
+      proveedor_key: normProvider(proveedor),
+      billetera,
+      categoria,
+      descripcion: desc,
+      monto: round(monto, 2),
+      hoja_origen: hojaOrigen,
+      fila_origen: r + 1,
+    });
+  }
+
+  return out;
+}
+
+async function fetchVirtualSheetCsv(
+  sheetUrlOrId: string,
+  mesKey: string,
+  customTabName?: string
+): Promise<{ csvText: string; hojaOrigen: string }> {
+  const sheetId = sheetIdFromUrl(sheetUrlOrId);
+  if (!sheetId) {
+    throw new Error(
+      "Falta configurar la URL o ID del Google Sheet de Gastos Virtuales."
+    );
+  }
+  const gidMatch = /[?&#]gid=(\d+)/.exec(sheetUrlOrId);
+  const gid = gidMatch ? gidMatch[1] : "";
+
+  const mesTab = contableTabNameForMonth(mesKey);
+  const [yr] = mesKey.split("-");
+  const mesSolo = mesTab.split(" ")[0] || "";
+  const mesCap =
+    mesSolo.charAt(0).toUpperCase() + mesSolo.slice(1).toLowerCase();
+
+  const candidates = Array.from(
+    new Set(
+      [
+        customTabName?.trim(),
+        mesTab,
+        `${mesSolo} ${yr}`,
+        `${mesCap} ${yr?.slice(-2)}`,
+        `${mesCap} ${yr}`,
+        mesSolo,
+        mesCap,
+      ].filter(Boolean) as string[]
+    )
+  );
+
+  for (const tab of candidates) {
+    const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(
+      tab
+    )}`;
+    try {
+      const resp = await fetch(url, { cache: "no-store" });
+      if (!resp.ok) continue;
+      const txt = await resp.text();
+      if (txt && !txt.trim().startsWith("<!DOCTYPE") && txt.includes(",")) {
+        return { csvText: txt, hojaOrigen: tab };
+      }
+    } catch {
+      // probar siguiente pestaña
+    }
+  }
+
+  const fallbackUrl = gid
+    ? `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`
+    : `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv`;
+  const resp = await fetch(fallbackUrl, { cache: "no-store" });
+  if (!resp.ok) {
+    throw new Error(
+      `No se pudo leer la planilla de Gastos Virtuales (HTTP ${resp.status}). Verificá que tenga permiso 'Cualquier persona con el enlace puede ver'.`
+    );
+  }
+  const txt = await resp.text();
+  if (!txt || txt.trim().startsWith("<!DOCTYPE")) {
+    throw new Error(
+      "Google Sheets devolvió una pantalla de acceso. Compartí la planilla como 'Cualquier persona con el enlace (Lector)'."
+    );
+  }
+  return { csvText: txt, hojaOrigen: customTabName || mesTab };
+}
+
+export async function syncGastosVirtuales(params: {
+  mesKey?: string;
+  sheetUrl?: string;
+  tabName?: string;
+  csvText?: string;
+}): Promise<VirtualExpensesSummary> {
+  const cfg = loadConfig();
+  const mesKey = params.mesKey || todayArgIso().slice(0, 7);
+  const sheetUrl = (params.sheetUrl || cfg.sheet_virtual_url || "").trim();
+
+  if (params.sheetUrl && params.sheetUrl.trim()) {
+    saveConfig({ sheet_virtual_url: params.sheetUrl.trim() });
+  }
+
+  let csvText = params.csvText || "";
+  let hojaOrigen = params.tabName || contableTabNameForMonth(mesKey);
+
+  if (!csvText.trim()) {
+    const fetched = await fetchVirtualSheetCsv(sheetUrl, mesKey, params.tabName);
+    csvText = fetched.csvText;
+    hojaOrigen = fetched.hojaOrigen;
+  }
+
+  const items = parseGastosVirtualesGrid(parseCsv(csvText), {
+    mesKey,
+    hojaOrigen,
+  });
+
+  // Agrupar meses presentes para reemplazar limpiamente solo los meses importados
+  const affectedMonths = Array.from(
+    new Set(items.length > 0 ? items.map((i) => i.mes_key) : [mesKey])
+  );
+
+  // Persistir en lote en Neon PostgreSQL
+  if (hasPostgresUrl()) {
+    await ensurePgSchema();
+    await withPg(async (pg) => {
+      await pg.query(
+        "DELETE FROM virtual_expenses WHERE mes_key = ANY($1::text[])",
+        [affectedMonths]
+      );
+      if (items.length > 0) {
+        await pg.query(
+          `INSERT INTO virtual_expenses (
+             hash, mes_key, fecha, proveedor, proveedor_key, billetera,
+             categoria, descripcion, monto, hoja_origen, fila_origen, actualizado_en
+           )
+           SELECT x.hash, x.mes_key, x.fecha::date, x.proveedor, x.proveedor_key, x.billetera,
+                  x.categoria, x.descripcion, x.monto, x.hoja_origen, x.fila_origen, now()
+             FROM jsonb_to_recordset($1::jsonb) AS x(
+               hash text, mes_key text, fecha text, proveedor text, proveedor_key text,
+               billetera text, categoria text, descripcion text, monto numeric,
+               hoja_origen text, fila_origen int
+             )
+           ON CONFLICT (hash) DO UPDATE SET
+             monto = EXCLUDED.monto,
+             billetera = EXCLUDED.billetera,
+             categoria = EXCLUDED.categoria,
+             descripcion = EXCLUDED.descripcion,
+             actualizado_en = now()`,
+          [JSON.stringify(items)]
+        );
+      }
+    });
+  }
+
+  // Persistir también en SQLite local (para Cierre Semanal/Mensual)
+  runTransaction(() => {
+    for (const mk of affectedMonths) {
+      executeSql("DELETE FROM virtual_expenses WHERE mes_key = ?", [mk]);
+    }
+    for (const it of items) {
+      executeSql(
+        `INSERT OR REPLACE INTO virtual_expenses (
+           hash, mes_key, fecha, proveedor, proveedor_key, billetera,
+           categoria, descripcion, monto, hoja_origen, fila_origen, actualizado_en
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+        [
+          it.hash,
+          it.mes_key,
+          it.fecha,
+          it.proveedor,
+          it.proveedor_key,
+          it.billetera,
+          it.categoria,
+          it.descripcion,
+          it.monto,
+          it.hoja_origen,
+          it.fila_origen,
+        ]
+      );
+    }
+  });
+
+  await markDatabaseUpdated("gastos_virtuales");
+  return getGastosVirtualesSummary(mesKey);
+}
+
+export async function getGastosVirtualesSummary(
+  mesKey?: string
+): Promise<VirtualExpensesSummary> {
+  const cfg = loadConfig();
+  const targetMes = mesKey || todayArgIso().slice(0, 7);
+  let rows: VirtualExpenseItem[] = [];
+
+  if (hasPostgresUrl()) {
+    try {
+      await ensurePgSchema();
+      const pgRows = await pgQueryAll<Record<string, unknown>>(
+        `SELECT id, hash, mes_key, to_char(fecha, 'YYYY-MM-DD') AS fecha,
+                proveedor, proveedor_key, billetera, categoria, descripcion,
+                COALESCE(monto, 0)::float AS monto, hoja_origen, fila_origen
+         FROM virtual_expenses
+         WHERE mes_key = $1::text
+         ORDER BY fecha DESC, id DESC`,
+        [targetMes]
+      );
+      rows = pgRows.map((r) => ({
+        id: Number(r.id),
+        hash: String(r.hash || ""),
+        mes_key: String(r.mes_key || targetMes),
+        fecha: String(r.fecha || ""),
+        proveedor: String(r.proveedor || ""),
+        proveedor_key: String(r.proveedor_key || ""),
+        billetera: String(r.billetera || "Billetera / Banco"),
+        categoria: String(r.categoria || "Gasto Virtual"),
+        descripcion: String(r.descripcion || ""),
+        monto: round(Number(r.monto || 0), 2),
+        hoja_origen: String(r.hoja_origen || ""),
+        fila_origen: Number(r.fila_origen || 0),
+      }));
+    } catch {
+      rows = [];
+    }
+  } else {
+    const localRows = queryAll<Record<string, unknown>>(
+      `SELECT id, hash, mes_key, fecha, proveedor, proveedor_key, billetera,
+              categoria, descripcion, monto, hoja_origen, fila_origen
+       FROM virtual_expenses
+       WHERE mes_key = ?
+       ORDER BY fecha DESC, id DESC`,
+      [targetMes]
+    );
+    rows = localRows.map((r) => ({
+      id: Number(r.id),
+      hash: String(r.hash || ""),
+      mes_key: String(r.mes_key || targetMes),
+      fecha: String(r.fecha || ""),
+      proveedor: String(r.proveedor || ""),
+      proveedor_key: String(r.proveedor_key || ""),
+      billetera: String(r.billetera || "Billetera / Banco"),
+      categoria: String(r.categoria || "Gasto Virtual"),
+      descripcion: String(r.descripcion || ""),
+      monto: round(Number(r.monto || 0), 2),
+      hoja_origen: String(r.hoja_origen || ""),
+      fila_origen: Number(r.fila_origen || 0),
+    }));
+  }
+
+  const total = round(rows.reduce((s, r) => s + r.monto, 0), 2);
+  const byWallet = new Map<string, { billetera: string; monto: number; items: number }>();
+  const byCat = new Map<string, { categoria: string; monto: number; items: number }>();
+
+  for (const r of rows) {
+    const wk = normKey(r.billetera);
+    const we = byWallet.get(wk) || { billetera: r.billetera, monto: 0, items: 0 };
+    we.monto += r.monto;
+    we.items += 1;
+    byWallet.set(wk, we);
+
+    const ck = normKey(r.categoria);
+    const ce = byCat.get(ck) || { categoria: r.categoria, monto: 0, items: 0 };
+    ce.monto += r.monto;
+    ce.items += 1;
+    byCat.set(ck, ce);
+  }
+
+  return {
+    configured_url: cfg.sheet_virtual_url || "",
+    mes_key: targetMes,
+    total,
+    count: rows.length,
+    por_billetera: Array.from(byWallet.values())
+      .sort((a, b) => b.monto - a.monto)
+      .map((x) => ({
+        ...x,
+        monto: round(x.monto, 2),
+        pct: round(safeDiv(x.monto, total), 4),
+      })),
+    por_categoria: Array.from(byCat.values())
+      .sort((a, b) => b.monto - a.monto)
+      .map((x) => ({
+        ...x,
+        monto: round(x.monto, 2),
+        pct: round(safeDiv(x.monto, total), 4),
+      })),
+    items: rows,
+  };
+}

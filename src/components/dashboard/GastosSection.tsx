@@ -17,10 +17,12 @@ import {
   ChevronUp,
   Building2,
   Wallet,
+  CreditCard,
 } from "lucide-react";
 import { CargaGastosSection } from "@/components/admin/CargaGastosSection";
 import { DatosSection } from "@/components/admin/DatosSection";
 import { BalanceMensualPanel } from "@/components/dashboard/BalanceMensualPanel";
+import { GastosVirtualesPanel } from "@/components/dashboard/GastosVirtualesPanel";
 import {
   Card,
   CardContent,
@@ -119,7 +121,7 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
   const [showMovementsAccordion, setShowMovementsAccordion] = useState(false);
   const [showQualityAccordion, setShowQualityAccordion] = useState(false);
   const [gastosTab, setGastosTab] = useState<
-    "proveedores" | "balance" | "cajas"
+    "proveedores" | "balance" | "virtuales" | "cajas"
   >("proveedores");
   const [expandedProvCruce, setExpandedProvCruce] = useState<
     Record<string, boolean>
@@ -343,6 +345,16 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
         <Button
           type="button"
           size="sm"
+          variant={gastosTab === "virtuales" ? "default" : "outline"}
+          className="text-xs gap-1.5"
+          onClick={() => setGastosTab("virtuales")}
+        >
+          <CreditCard className="h-3.5 w-3.5" />
+          Gastos Virtuales (Billeteras / Bancos)
+        </Button>
+        <Button
+          type="button"
+          size="sm"
           variant={gastosTab === "cajas" ? "default" : "outline"}
           className="text-xs gap-1.5"
           onClick={() => setGastosTab("cajas")}
@@ -357,8 +369,13 @@ export function GastosSection({ data, onRefresh }: GastosSectionProps) {
         <BalanceMensualPanel defaultMesKey={activeContable?.mes_key} />
       )}
 
-      {/* PESTAÑA 1 y 3: KPIs compactos */}
-      {gastosTab !== "balance" && (
+      {/* PESTAÑA 3: GASTOS VIRTUALES (Billeteras y Bancos) */}
+      {gastosTab === "virtuales" && (
+        <GastosVirtualesPanel defaultMesKey={activeContable?.mes_key} />
+      )}
+
+      {/* PESTAÑA 1 y 4: KPIs compactos */}
+      {gastosTab !== "balance" && gastosTab !== "virtuales" && (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">

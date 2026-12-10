@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { DatabaseSync, initSqliteSchema, setTestSqliteDb } from "../src/lib/db/local-db";
+import { DatabaseSync, executeSql, initSqliteSchema, setTestSqliteDb } from "../src/lib/db/local-db";
 import { parseCsv } from "../src/lib/sheets/sync";
 import {
   parseBalanceCurrency,
   parseBalanceMensualGrid,
 } from "../src/lib/sheets/balance-mensual";
 import { GET as getBalanceApi, POST as postBalanceApi } from "../src/app/api/balance-mensual/route";
+import { GET as getVirtualApi, POST as postVirtualApi } from "../src/app/api/gastos-virtuales/route";
+import { buildMonthReport, buildWeekReport } from "../src/lib/analytics/local-analytics";
 import { crossCheckContableWithFudo, parseContableRows } from "../src/lib/sheets/contable";
 
 const REAL_BALANCE_CSV = `,,,,,,,,,,,,,,,,
@@ -170,5 +172,54 @@ describe("Balance Mensual parser, categorization & Contable provider grouping", 
     const item20 = check.items.find((i) => i.fecha === "2026-11-20");
     expect(item09?.fudo_expense_id).toBe("f3");
     expect(item20?.fudo_expense_id).toBe("f4");
+  });
+
+  it("syncs Gastos Virtuales and integrates both Fudo expenses and Virtual expenses into Weekly and Monthly closes", async () => {
+    // 1. Cargar gasto de Fudo en fudo_expenses para Noviembre S1
+    executeSql(
+      `INSERT INTO fudo_expenses (external_id, fecha, categoria, proveedor, proveedor_key, descripcion, monto, medio_pago, estado)
+       VALUES ('fudo-nov-1', '2026-11-03', 'Compras y proveedores', 'Los gringos Carniceria', 'los gringos carniceria', 'Carne', 260662, 'Efectivo', 'confirmed')`
+    );
+
+    // 2. Cargar Gastos Virtuales (Mercado Pago + Galicia) vía /api/gastos-virtuales
+    const virtualCsv = `Fecha,Proveedor,Billetera,Categoria,Detalle,Monto
+04/11/2026,Sistema FUDO,Mercado Pago,Software,Abono mensual,"$105,450"
+05/11/2026,EDEA,Banco Galicia,Servicios,Factura luz,"$420,000"`;
+
+    const postV = await postVirtualApi(
+      new Request("http://localhost:3000/api/gastos-virtuales", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mes: "2026-11",
+          tab_name: "NOVIEMBRE 26",
+          csv_text: virtualCsv,
+        }),
+      })
+    );
+    const vJson = await postV.json();
+    expect(vJson.ok).toBe(true);
+    expect(vJson.count).toBe(2);
+    expect(vJson.total).toBe(525450);
+    expect(vJson.por_billetera.length).toBe(2);
+
+    const getV = await (
+      await getVirtualApi(new Request("http://localhost:3000/api/gastos-virtuales?mes=2026-11"))
+    ).json();
+    expect(getV.ok).toBe(true);
+    expect(getV.total).toBe(525450);
+
+    // 3. Verificar que Cierre Semanal (2026-11-S1) y Mensual (2026-11) incluyan AMBOS (Fudo + Virtuales)
+    const wk = buildWeekReport("2026-11-S1");
+    expect(wk.gastos_fudo.total).toBe(260662);
+    expect(wk.gastos_fudo.count).toBe(1);
+    expect(wk.gastos_virtuales.total).toBe(525450);
+    expect(wk.gastos_virtuales.count).toBe(2);
+    expect(wk.resumen.gastos_total).toBe(786112);
+
+    const mo = buildMonthReport("2026-11");
+    expect(mo.gastos_fudo_total).toBe(260662);
+    expect(mo.gastos_virtuales_total).toBe(525450);
+    expect(mo.gastos_total).toBe(786112);
   });
 });

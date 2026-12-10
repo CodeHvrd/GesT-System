@@ -250,6 +250,24 @@ CREATE TABLE IF NOT EXISTS balance_mensual_snapshots (
     payload        TEXT NOT NULL,
     actualizado_en TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS virtual_expenses (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash           TEXT UNIQUE,
+    mes_key        TEXT NOT NULL DEFAULT '',
+    fecha          TEXT NOT NULL DEFAULT '',
+    proveedor      TEXT NOT NULL DEFAULT '',
+    proveedor_key  TEXT NOT NULL DEFAULT '',
+    billetera      TEXT NOT NULL DEFAULT 'Billetera / Banco',
+    categoria      TEXT NOT NULL DEFAULT 'Gasto Virtual',
+    descripcion    TEXT NOT NULL DEFAULT '',
+    monto          REAL NOT NULL DEFAULT 0,
+    hoja_origen    TEXT NOT NULL DEFAULT '',
+    fila_origen    INTEGER DEFAULT 0,
+    actualizado_en TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_vexp_mes ON virtual_expenses(mes_key);
+CREATE INDEX IF NOT EXISTS ix_vexp_fecha ON virtual_expenses(fecha);
 `;
 
 let activeDbOverride: DatabaseSyncInstance | null = null;

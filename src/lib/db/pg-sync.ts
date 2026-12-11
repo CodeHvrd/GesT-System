@@ -5,6 +5,7 @@ import { weekKey, todayAr, addDays, parseDate } from "../dates";
 import { norm, normKey, normProvider, parseNumber, round } from "../format";
 
 let lastHydratedAt = 0;
+let hydrateInFlight: Promise<void> | null = null;
 const HYDRATE_TTL_MS = 25_000;
 
 function sha1(...parts: unknown[]): string {
@@ -25,7 +26,11 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
   if (!force && now - lastHydratedAt < HYDRATE_TTL_MS) {
     return;
   }
+  if (hydrateInFlight) {
+    return hydrateInFlight;
+  }
 
+  const run = async () => {
   try {
     const localSalesCount = Number(
       queryOne<{ n: number }>("SELECT COUNT(*) AS n FROM sales")?.n || 0
@@ -75,9 +80,10 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
           LEFT JOIN product_cost_overrides pco ON pco.product_id = p.id AND pco.venue_id = p.venue_id
           LEFT JOIN product_categories c ON c.id = p.category_id
           WHERE s.state = 'CLOSED' AND si.canceled = false
+            AND s.business_date >= CURRENT_DATE - INTERVAL '200 days'
           GROUP BY 1, 2, 3, 4
           ORDER BY 1 DESC
-          LIMIT 6000
+          LIMIT 100000
         `),
         pgQueryAll<{
           id: string;
@@ -98,7 +104,7 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
           FROM expenses e
           LEFT JOIN providers p ON p.id = e.provider_id
           ORDER BY e.expense_date DESC
-          LIMIT 4000
+          LIMIT 25000
         `),
         pgQueryAll<{
           id: number;
@@ -325,6 +331,12 @@ export async function hydrateLocalFromPostgres(force = false): Promise<void> {
   } catch {
     // Continuar con datos locales si falla la conexión momentánea
   }
+  };
+
+  hydrateInFlight = run().finally(() => {
+    hydrateInFlight = null;
+  });
+  return hydrateInFlight;
 }
 
 /**

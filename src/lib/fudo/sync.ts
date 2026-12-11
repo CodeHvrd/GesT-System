@@ -998,6 +998,9 @@ export async function fetchFudoExpensesAndCashMovements(
     by_date: number;
     by_created_at: number;
     fallback_recent: number;
+    skipped_canceled: number;
+    skipped_range: number;
+    skipped_zero: number;
     pages_fetched: number;
   };
   error?: string;
@@ -1013,26 +1016,42 @@ export async function fetchFudoExpensesAndCashMovements(
   let byDateCount = 0;
   let byCreatedAtCount = 0;
   let fallbackRecentCount = 0;
+  let skippedCanceled = 0;
+  let skippedRange = 0;
+  let skippedZero = 0;
 
   const fetchExpensesPage = async (
     baseParams: Record<string, string | number>,
     page: number
   ): Promise<JsonApiResponse> => {
-    const includeTiers = [
-      "provider,expenseCategory,cashRegister,paymentMethod,expenseItems,payments",
-      "provider,expenseCategory,cashRegister,paymentMethod",
-      "provider,expenseCategory",
-      "",
+    const tiers: Array<Record<string, string>> = [
+      {
+        include: "provider,expenseCategory,cashRegister,paymentMethod,payments",
+        "fields[expense]":
+          "amount,date,description,status,canceled,createdAt,dueDate,receiptNumber,provider,expenseCategory,cashRegister,paymentMethod,payments",
+        "fields[provider]": "name",
+        "fields[expenseCategory]": "name",
+        "fields[cashRegister]": "name",
+        "fields[paymentMethod]": "name",
+        "fields[payment]": "amount,canceled",
+      },
+      {
+        include: "provider,expenseCategory,cashRegister,paymentMethod",
+      },
+      {
+        include: "provider,expenseCategory",
+      },
+      {},
     ];
     let lastErr: unknown = null;
-    for (const inc of includeTiers) {
+    for (const extra of tiers) {
       try {
         const q: Record<string, string | number> = {
           ...baseParams,
+          ...extra,
           "page[size]": 500,
           "page[number]": page,
         };
-        if (inc) q.include = inc;
         return await client.get("/expenses", q);
       } catch (err) {
         lastErr = err;
@@ -1080,9 +1099,7 @@ export async function fetchFudoExpensesAndCashMovements(
         }
       }
 
-      // Si una página no trajo IDs nuevos, la API ignoró page[number] o llegamos al final
       if (newInPass === 0) break;
-      // Si estamos en modo fallback descendente (-id) y ya pasamos ampliamente dFrom, cortar
       if (stopBeforeDate && oldestDateInPage && oldestDateInPage < stopBeforeDate) {
         break;
       }
@@ -1091,7 +1108,7 @@ export async function fetchFudoExpensesAndCashMovements(
   };
 
   try {
-    // Pasada 1: por Fecha de comprobante (date)
+    // Pasada 1: por Fecha de comprobante (date) — patrón exacto OpenAPI Fudo
     try {
       await collectPages(
         {
@@ -1106,14 +1123,13 @@ export async function fetchFudoExpensesAndCashMovements(
       expensesError = (err as Error).message;
     }
 
-    // Pasada 2: por Fecha de registro (createdAt en hora ARG = UTC-3),
-    // igual que la vista "Fecha de registro" del panel de Fudo
+    // Pasada 2: por Fecha de registro (createdAt en hora ARG = UTC-3) — OpenAPI exige lte. (no lt.)
     try {
       const createdStart = `${dFrom}T03:00:00Z`;
-      const createdEnd = `${addDays(dTo, 1)}T03:00:00Z`;
+      const createdEnd = `${addDays(dTo, 1)}T02:59:59Z`;
       await collectPages(
         {
-          "filter[createdAt]": `and(gte.${createdStart},lt.${createdEnd})`,
+          "filter[createdAt]": `and(gte.${createdStart},lte.${createdEnd})`,
           sort: "id",
         },
         () => {
@@ -1127,8 +1143,7 @@ export async function fetchFudoExpensesAndCashMovements(
       }
     }
 
-    // Pasada 3 (respaldo): si los filtros fallaron o trajeron muy poco, barrer /expenses descendente
-    // desde el más reciente hasta 7 días antes de dFrom para no perder ningún gasto por formato de filtro.
+    // Pasada 3 (respaldo): si ambas pasadas filtradas trajeron 0, barrer /expenses descendente (-id)
     if (rawEntries.length === 0) {
       try {
         const stopDate = addDays(dFrom, -7);
@@ -1139,7 +1154,6 @@ export async function fetchFudoExpensesAndCashMovements(
           },
           stopDate
         );
-        if (fallbackRecentCount > 0) expensesError = undefined;
       } catch (err) {
         if (!expensesError) expensesError = (err as Error).message;
       }
@@ -1147,24 +1161,32 @@ export async function fetchFudoExpensesAndCashMovements(
 
     for (const { exp, inc } of rawEntries) {
       const attrs = exp.attributes || {};
-      if (attrs.canceled) continue;
+      if (attrs.canceled) {
+        skippedCanceled += 1;
+        continue;
+      }
 
       const dateAttr = String(attrs.date || "").slice(0, 10);
       const createdAttr =
         localDateFromUtc(attrs.createdAt) ||
         String(attrs.createdAt || "").slice(0, 10);
       const fecha = dateAttr || createdAttr;
-      if (!fecha) continue;
+      if (!fecha) {
+        skippedRange += 1;
+        continue;
+      }
 
-      // En modo fallback sin filtro, descartar registros fuera del rango (ni date ni createdAt en rango)
       const inRange =
         (dateAttr >= dFrom && dateAttr <= dTo) ||
         (createdAttr >= dFrom && createdAttr <= dTo);
-      if (!inRange) continue;
+      if (!inRange) {
+        skippedRange += 1;
+        continue;
+      }
 
-      // Calcular monto: cabecera (amount/total/paidAmount) o suma de payments / expenseItems si cabecera viene en 0
-      let rawAmount = Number(
-        attrs.amount ?? attrs.total ?? attrs.paidAmount ?? attrs.cost ?? 0
+      // Calcular monto: cabecera (amount/total/paidAmount) o suma de payments si cabecera viene en 0
+      let rawAmount = Math.abs(
+        Number(attrs.amount ?? attrs.total ?? attrs.paidAmount ?? attrs.cost ?? 0)
       );
       if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
         const payRefs = exp.relationships?.payments?.data;
@@ -1172,29 +1194,18 @@ export async function fetchFudoExpensesAndCashMovements(
           let pSum = 0;
           for (const pr of payRefs) {
             const po = inc.get(`Payment|${String(pr.id)}`) || inc.get(String(pr.id));
-            pSum += Number(po?.attributes?.amount || 0);
+            if (po?.attributes?.canceled) continue;
+            pSum += Math.abs(Number(po?.attributes?.amount || 0));
           }
           if (pSum > 0) rawAmount = pSum;
         }
       }
-      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
-        const itemRefs = exp.relationships?.expenseItems?.data;
-        if (Array.isArray(itemRefs) && itemRefs.length > 0) {
-          let iSum = 0;
-          for (const ir of itemRefs) {
-            const io =
-              inc.get(`ExpenseItem|${String(ir.id)}`) || inc.get(String(ir.id));
-            const ia = io?.attributes || {};
-            const lineVal = Number(ia.amount ?? ia.total ?? 0);
-            if (lineVal > 0) iSum += lineVal;
-            else iSum += Number(ia.price || 0) * Number(ia.quantity || 1);
-          }
-          if (iSum > 0) rawAmount = iSum;
-        }
-      }
 
       const monto = round(rawAmount, 2);
-      if (monto <= 0) continue;
+      if (monto <= 0) {
+        skippedZero += 1;
+        continue;
+      }
 
       const pRef = exp.relationships?.provider?.data;
       const pid = pRef && !Array.isArray(pRef) ? String(pRef.id) : "";
@@ -1365,6 +1376,9 @@ export async function fetchFudoExpensesAndCashMovements(
       by_date: byDateCount,
       by_created_at: byCreatedAtCount,
       fallback_recent: fallbackRecentCount,
+      skipped_canceled: skippedCanceled,
+      skipped_range: skippedRange,
+      skipped_zero: skippedZero,
       pages_fetched: pagesFetched,
     },
     error: expensesError,

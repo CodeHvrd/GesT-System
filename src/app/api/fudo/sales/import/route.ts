@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { FudoClient } from "@/lib/fudo/client";
 import {
   fetchSales,
+  fetchFudoExpensesAndCashMovements,
+  saveFudoExpensesAndCashToLocalDb,
   resolveFudoCredentials,
   syncFudoToPostgres,
 } from "@/lib/fudo/sync";
@@ -38,8 +40,14 @@ export async function POST(request: Request) {
       apiUrl: creds.apiUrl,
     });
 
-    const res = await fetchSales(client, dFrom, dTo);
+    const [res, expData] = await Promise.all([
+      fetchSales(client, dFrom, dTo),
+      fetchFudoExpensesAndCashMovements(client, dFrom, dTo).catch(() => undefined),
+    ]);
     const dbRes = replaceSalesWeeks(res.lines);
+    if (expData) {
+      saveFudoExpensesAndCashToLocalDb(expData);
+    }
     let pgRes: Record<string, unknown> = {};
     try {
       const pg = await syncFudoToPostgres({
@@ -47,8 +55,13 @@ export async function POST(request: Request) {
         dTo,
         pgSales: res.pgSales,
         catalog: res.catalog,
+        expData,
       });
-      pgRes = { pg_synced: pg.ok, pg_sales_written: pg.sales_written };
+      pgRes = {
+        pg_synced: pg.ok,
+        pg_sales_written: pg.sales_written,
+        pg_expenses_written: pg.expenses_written,
+      };
     } catch (e) {
       pgRes = { pg_synced: false, pg_error: (e as Error).message };
     }

@@ -993,6 +993,13 @@ export async function fetchFudoExpensesAndCashMovements(
   expenses: FudoSyncedExpense[];
   cash_principal: FudoSyncedExpense[];
   cash_grande: FudoSyncedExpense[];
+  stats?: {
+    total_fetched: number;
+    by_date: number;
+    by_created_at: number;
+    fallback_recent: number;
+    pages_fetched: number;
+  };
   error?: string;
 }> {
   const expenses: FudoSyncedExpense[] = [];
@@ -1000,136 +1007,291 @@ export async function fetchFudoExpensesAndCashMovements(
   const cashGrande: FudoSyncedExpense[] = [];
   let expensesError: string | undefined;
 
-  try {
+  const seenExpenseIds = new Set<string>();
+  const rawEntries: Array<{ exp: JsonApiResource; inc: Map<string, JsonApiResource> }> = [];
+  let pagesFetched = 0;
+  let byDateCount = 0;
+  let byCreatedAtCount = 0;
+  let fallbackRecentCount = 0;
+
+  const fetchExpensesPage = async (
+    baseParams: Record<string, string | number>,
+    page: number
+  ): Promise<JsonApiResponse> => {
+    const includeTiers = [
+      "provider,expenseCategory,cashRegister,paymentMethod,expenseItems,payments",
+      "provider,expenseCategory,cashRegister,paymentMethod",
+      "provider,expenseCategory",
+      "",
+    ];
+    let lastErr: unknown = null;
+    for (const inc of includeTiers) {
+      try {
+        const q: Record<string, string | number> = {
+          ...baseParams,
+          "page[size]": 500,
+          "page[number]": page,
+        };
+        if (inc) q.include = inc;
+        return await client.get("/expenses", q);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  };
+
+  const collectPages = async (
+    baseParams: Record<string, string | number>,
+    onAdded: () => void,
+    stopBeforeDate?: string
+  ) => {
+    const passSeen = new Set<string>();
     let page = 1;
     while (page <= 30) {
-      let resp: JsonApiResponse;
-      try {
-        resp = await client.get("/expenses", {
-          "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
-          include: "provider,expenseCategory,cashRegister,paymentMethod",
-          "page[size]": 500,
-          "page[number]": page,
-          sort: "id",
-        });
-      } catch {
-        resp = await client.get("/expenses", {
-          "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
-          include: "provider,expenseCategory",
-          "page[size]": 500,
-          "page[number]": page,
-          sort: "id",
-        });
-      }
+      const resp = await fetchExpensesPage(baseParams, page);
+      pagesFetched += 1;
       const rows = resp.data || [];
+      if (rows.length === 0) break;
+
       const inc = indexIncluded(resp.included);
+      let newInPass = 0;
+      let oldestDateInPage = "";
 
       for (const exp of rows) {
+        const id = String(exp.id || "");
+        if (!id || passSeen.has(id)) continue;
+        passSeen.add(id);
+        newInPass += 1;
+
         const attrs = exp.attributes || {};
-        if (attrs.canceled) continue;
-        const fecha = String(attrs.date || "").slice(0, 10);
-        if (!fecha) continue;
-        const monto = round(Number(attrs.amount || 0), 2);
-        if (monto <= 0) continue;
-
-        const pRef = exp.relationships?.provider?.data;
-        const pid = pRef && !Array.isArray(pRef) ? String(pRef.id) : "";
-        const provObj = pid ? inc.get(`Provider|${pid}`) || inc.get(pid) : null;
-        const proveedor = norm(provObj?.attributes?.name || "");
-
-        const cRef = exp.relationships?.expenseCategory?.data;
-        const cid = cRef && !Array.isArray(cRef) ? String(cRef.id) : "";
-        const catObj = cid
-          ? inc.get(`ExpenseCategory|${cid}`) || inc.get(cid)
-          : null;
-        const categoria = norm(
-          catObj?.attributes?.name || "Materia Prima / Insumos"
-        );
-
-        const crRef = exp.relationships?.cashRegister?.data;
-        const crid = crRef && !Array.isArray(crRef) ? String(crRef.id) : "";
-        const crObj = crid
-          ? inc.get(`CashRegister|${crid}`) || inc.get(crid)
-          : null;
-        const cajaNombre = normKey(crObj?.attributes?.name || "");
-
-        const pmRef = exp.relationships?.paymentMethod?.data;
-        const pmid = pmRef && !Array.isArray(pmRef) ? String(pmRef.id) : "";
-        const pmObj = pmid
-          ? inc.get(`PaymentMethod|${pmid}`) || inc.get(pmid)
-          : null;
-        const pmName = norm(pmObj?.attributes?.name || "");
-
-        const descripcion = norm(
-          attrs.description || attrs.receiptNumber || ""
-        );
-        const numeroFactura = norm(
-          attrs.receiptNumber || attrs.invoiceNumber || ""
-        );
-        const fechaVenc = attrs.dueDate ? String(attrs.dueDate).slice(0, 10) : "";
-        const rawStatus = String(attrs.status || attrs.paymentStatus || "").toLowerCase();
-        const medioPago =
-          pmName ||
-          norm(
-            attrs.paymentMethod ||
-              attrs.paymentType ||
-              (rawStatus === "unpaid" || rawStatus === "pending"
-                ? "Cta. Corriente"
-                : "Efectivo")
-          );
-        const textKey = `${normKey(categoria)} ${normKey(descripcion)} ${cajaNombre}`;
-
-        // Si el gasto tiene Proveedor asignado (ej. "Los gringos Carniceria" en "Compras y proveedores"),
-        // SIEMPRE entra como compra de proveedor/insumo aunque se haya pagado desde Caja Grande o Principal.
-        let origenFudo: "insumo_receta" | "caja_principal" | "caja_grande" =
-          "insumo_receta";
-        if (!proveedor) {
-          if (
-            cajaNombre.includes("grande") ||
-            textKey.includes("caja grande")
-          ) {
-            origenFudo = "caja_grande";
-          } else if (
-            cajaNombre.includes("principal") ||
-            textKey.includes("movimientos de caja") ||
-            textKey.includes("retiro caja principal")
-          ) {
-            origenFudo = "caja_principal";
-          }
+        const dStr =
+          String(attrs.date || "").slice(0, 10) ||
+          localDateFromUtc(attrs.createdAt) ||
+          String(attrs.createdAt || "").slice(0, 10);
+        if (dStr && (!oldestDateInPage || dStr < oldestDateInPage)) {
+          oldestDateInPage = dStr;
         }
 
-        const item: FudoSyncedExpense = {
-          external_id: String(exp.id),
-          fecha,
-          fecha_vencimiento: fechaVenc,
-          proveedor: proveedor || descripcion || "Sin proveedor",
-          proveedor_key: normProvider(proveedor || descripcion),
-          categoria,
-          numero_factura: numeroFactura,
-          descripcion,
-          monto,
-          status:
-            rawStatus === "paid" || rawStatus === "pagado"
-              ? "paid"
-              : rawStatus === "unpaid" || rawStatus === "pending"
-              ? "unpaid"
-              : rawStatus || "cargado",
-          medio_pago: medioPago,
-          origen_fudo: origenFudo,
-          payload: exp as unknown as Record<string, unknown>,
-        };
-
-        if (origenFudo === "caja_principal") {
-          cashPrincipal.push(item);
-        } else if (origenFudo === "caja_grande") {
-          cashGrande.push(item);
-        } else {
-          expenses.push(item);
+        if (!seenExpenseIds.has(id)) {
+          seenExpenseIds.add(id);
+          rawEntries.push({ exp, inc });
+          onAdded();
         }
       }
 
-      if (rows.length < 500) break;
+      // Si una página no trajo IDs nuevos, la API ignoró page[number] o llegamos al final
+      if (newInPass === 0) break;
+      // Si estamos en modo fallback descendente (-id) y ya pasamos ampliamente dFrom, cortar
+      if (stopBeforeDate && oldestDateInPage && oldestDateInPage < stopBeforeDate) {
+        break;
+      }
       page += 1;
+    }
+  };
+
+  try {
+    // Pasada 1: por Fecha de comprobante (date)
+    try {
+      await collectPages(
+        {
+          "filter[date]": `and(gte.${dFrom},lte.${dTo})`,
+          sort: "id",
+        },
+        () => {
+          byDateCount += 1;
+        }
+      );
+    } catch (err) {
+      expensesError = (err as Error).message;
+    }
+
+    // Pasada 2: por Fecha de registro (createdAt en hora ARG = UTC-3),
+    // igual que la vista "Fecha de registro" del panel de Fudo
+    try {
+      const createdStart = `${dFrom}T03:00:00Z`;
+      const createdEnd = `${addDays(dTo, 1)}T03:00:00Z`;
+      await collectPages(
+        {
+          "filter[createdAt]": `and(gte.${createdStart},lt.${createdEnd})`,
+          sort: "id",
+        },
+        () => {
+          byCreatedAtCount += 1;
+        }
+      );
+      if (byCreatedAtCount > 0) expensesError = undefined;
+    } catch (err) {
+      if (!expensesError && byDateCount === 0) {
+        expensesError = (err as Error).message;
+      }
+    }
+
+    // Pasada 3 (respaldo): si los filtros fallaron o trajeron muy poco, barrer /expenses descendente
+    // desde el más reciente hasta 7 días antes de dFrom para no perder ningún gasto por formato de filtro.
+    if (rawEntries.length === 0) {
+      try {
+        const stopDate = addDays(dFrom, -7);
+        await collectPages(
+          { sort: "-id" },
+          () => {
+            fallbackRecentCount += 1;
+          },
+          stopDate
+        );
+        if (fallbackRecentCount > 0) expensesError = undefined;
+      } catch (err) {
+        if (!expensesError) expensesError = (err as Error).message;
+      }
+    }
+
+    for (const { exp, inc } of rawEntries) {
+      const attrs = exp.attributes || {};
+      if (attrs.canceled) continue;
+
+      const dateAttr = String(attrs.date || "").slice(0, 10);
+      const createdAttr =
+        localDateFromUtc(attrs.createdAt) ||
+        String(attrs.createdAt || "").slice(0, 10);
+      const fecha = dateAttr || createdAttr;
+      if (!fecha) continue;
+
+      // En modo fallback sin filtro, descartar registros fuera del rango (ni date ni createdAt en rango)
+      const inRange =
+        (dateAttr >= dFrom && dateAttr <= dTo) ||
+        (createdAttr >= dFrom && createdAttr <= dTo);
+      if (!inRange) continue;
+
+      // Calcular monto: cabecera (amount/total/paidAmount) o suma de payments / expenseItems si cabecera viene en 0
+      let rawAmount = Number(
+        attrs.amount ?? attrs.total ?? attrs.paidAmount ?? attrs.cost ?? 0
+      );
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        const payRefs = exp.relationships?.payments?.data;
+        if (Array.isArray(payRefs) && payRefs.length > 0) {
+          let pSum = 0;
+          for (const pr of payRefs) {
+            const po = inc.get(`Payment|${String(pr.id)}`) || inc.get(String(pr.id));
+            pSum += Number(po?.attributes?.amount || 0);
+          }
+          if (pSum > 0) rawAmount = pSum;
+        }
+      }
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        const itemRefs = exp.relationships?.expenseItems?.data;
+        if (Array.isArray(itemRefs) && itemRefs.length > 0) {
+          let iSum = 0;
+          for (const ir of itemRefs) {
+            const io =
+              inc.get(`ExpenseItem|${String(ir.id)}`) || inc.get(String(ir.id));
+            const ia = io?.attributes || {};
+            const lineVal = Number(ia.amount ?? ia.total ?? 0);
+            if (lineVal > 0) iSum += lineVal;
+            else iSum += Number(ia.price || 0) * Number(ia.quantity || 1);
+          }
+          if (iSum > 0) rawAmount = iSum;
+        }
+      }
+
+      const monto = round(rawAmount, 2);
+      if (monto <= 0) continue;
+
+      const pRef = exp.relationships?.provider?.data;
+      const pid = pRef && !Array.isArray(pRef) ? String(pRef.id) : "";
+      const provObj = pid ? inc.get(`Provider|${pid}`) || inc.get(pid) : null;
+      const proveedor = norm(provObj?.attributes?.name || "");
+
+      const cRef = exp.relationships?.expenseCategory?.data;
+      const cid = cRef && !Array.isArray(cRef) ? String(cRef.id) : "";
+      const catObj = cid
+        ? inc.get(`ExpenseCategory|${cid}`) || inc.get(cid)
+        : null;
+      const categoria = norm(
+        catObj?.attributes?.name || "Materia Prima / Insumos"
+      );
+
+      const crRef = exp.relationships?.cashRegister?.data;
+      const crid = crRef && !Array.isArray(crRef) ? String(crRef.id) : "";
+      const crObj = crid
+        ? inc.get(`CashRegister|${crid}`) || inc.get(crid)
+        : null;
+      const cajaNombre = normKey(crObj?.attributes?.name || "");
+
+      const pmRef = exp.relationships?.paymentMethod?.data;
+      const pmid = pmRef && !Array.isArray(pmRef) ? String(pmRef.id) : "";
+      const pmObj = pmid
+        ? inc.get(`PaymentMethod|${pmid}`) || inc.get(pmid)
+        : null;
+      const pmName = norm(pmObj?.attributes?.name || "");
+
+      const descripcion = norm(
+        attrs.description || attrs.receiptNumber || ""
+      );
+      const numeroFactura = norm(
+        attrs.receiptNumber || attrs.invoiceNumber || ""
+      );
+      const fechaVenc = attrs.dueDate ? String(attrs.dueDate).slice(0, 10) : "";
+      const rawStatus = String(
+        attrs.status || attrs.paymentStatus || ""
+      ).toLowerCase();
+      const medioPago =
+        pmName ||
+        norm(
+          attrs.paymentMethod ||
+            attrs.paymentType ||
+            (rawStatus === "unpaid" || rawStatus === "pending"
+              ? "Cta. Corriente"
+              : "Efectivo")
+        );
+      const textKey = `${normKey(categoria)} ${normKey(descripcion)} ${cajaNombre}`;
+
+      // Si el gasto tiene Proveedor asignado (ej. "Los gringos Carniceria" en "Compras y proveedores"),
+      // SIEMPRE entra como compra de proveedor/insumo aunque se haya pagado desde Caja Grande o Principal.
+      let origenFudo: "insumo_receta" | "caja_principal" | "caja_grande" =
+        "insumo_receta";
+      if (!proveedor) {
+        if (
+          cajaNombre.includes("grande") ||
+          textKey.includes("caja grande")
+        ) {
+          origenFudo = "caja_grande";
+        } else if (
+          cajaNombre.includes("principal") ||
+          textKey.includes("movimientos de caja") ||
+          textKey.includes("retiro caja principal")
+        ) {
+          origenFudo = "caja_principal";
+        }
+      }
+
+      const item: FudoSyncedExpense = {
+        external_id: String(exp.id),
+        fecha,
+        fecha_vencimiento: fechaVenc,
+        proveedor: proveedor || descripcion || "Sin proveedor",
+        proveedor_key: normProvider(proveedor || descripcion),
+        categoria,
+        numero_factura: numeroFactura,
+        descripcion,
+        monto,
+        status:
+          rawStatus === "paid" || rawStatus === "pagado"
+            ? "paid"
+            : rawStatus === "unpaid" || rawStatus === "pending"
+            ? "unpaid"
+            : rawStatus || "cargado",
+        medio_pago: medioPago,
+        origen_fudo: origenFudo,
+        payload: exp as unknown as Record<string, unknown>,
+      };
+
+      if (origenFudo === "caja_principal") {
+        cashPrincipal.push(item);
+      } else if (origenFudo === "caja_grande") {
+        cashGrande.push(item);
+      } else {
+        expenses.push(item);
+      }
     }
   } catch (err) {
     expensesError = (err as Error).message;
@@ -1198,6 +1360,13 @@ export async function fetchFudoExpensesAndCashMovements(
     expenses,
     cash_principal: cashPrincipal,
     cash_grande: cashGrande,
+    stats: {
+      total_fetched: rawEntries.length,
+      by_date: byDateCount,
+      by_created_at: byCreatedAtCount,
+      fallback_recent: fallbackRecentCount,
+      pages_fetched: pagesFetched,
+    },
     error: expensesError,
   };
 }

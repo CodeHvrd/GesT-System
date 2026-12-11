@@ -148,6 +148,7 @@ export async function POST(request: Request) {
           expensesInfo = {
             ...saved,
             expenses_range: `${expFrom}..${dTo}`,
+            expenses_stats: expData.stats,
             ...(expData.error ? { expenses_warning: expData.error } : {}),
           };
         } else {

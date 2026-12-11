@@ -82,8 +82,15 @@ export function MensualSection() {
       const json = await res.json();
       if (json.ok && json.fudo?.ok) {
         await loadMonth(monthKey, true);
+        const expCount =
+          Number(json.fudo?.fudo_insumos || 0) +
+          Number(json.fudo?.caja_principal || 0) +
+          Number(json.fudo?.caja_grande || 0);
+        const expWarn = json.fudo?.expenses_warning
+          ? ` (aviso: ${json.fudo.expenses_warning})`
+          : "";
         setSyncMsg(
-          `Fudo sincronizado para ${report.label}: ventas y gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.`
+          `Fudo sincronizado para ${report.label}: ${json.fudo?.sales_closed ?? 0} ventas y ${expCount} gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.${expWarn}`
         );
       } else {
         setSyncMsg(

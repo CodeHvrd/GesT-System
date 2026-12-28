@@ -54,6 +54,12 @@ export function getPgPool(): Pool {
       max: 12,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 15000,
+      query_timeout: 20000,
+      statement_timeout: 20000,
+      keepAlive: true,
+    });
+    pool.on("error", () => {
+      // Evita que un corte de socket inactivo en Neon trabe o tire el proceso
     });
   }
   return pool;

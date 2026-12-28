@@ -31,6 +31,7 @@ export default function HomePage() {
   const [pendingCount, setPendingCount] = useState(0);
   const [versionInfo, setVersionInfo] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const dashAbortRef = useRef<AbortController | null>(null);
@@ -115,6 +116,8 @@ export default function HomePage() {
       dashAbortRef.current = controller;
 
       setLoading(true);
+      setLoadError(null);
+      const timeoutId = setTimeout(() => controller.abort("timeout"), 25000);
       try {
         const qs = new URLSearchParams();
         if (p) qs.set("preset", p);
@@ -126,6 +129,9 @@ export default function HomePage() {
           cache: "no-store",
           signal: controller.signal,
         });
+        if (!dashRes.ok) {
+          throw new Error(`El servidor respondió HTTP ${dashRes.status}`);
+        }
         const dashJson = await dashRes.json();
 
         if (dashJson.ok) {
@@ -140,14 +146,23 @@ export default function HomePage() {
           } else if (p === "mes-anterior") {
             setTimeout(() => void prefetchPreset("este-mes", ch), 400);
           }
+        } else {
+          setLoadError(dashJson.error || "No se pudieron cargar los datos del tablero.");
         }
 
         if (opts?.refreshAux) {
           void fetchAuxData(false);
         }
       } catch (err) {
-        if ((err as Error)?.name === "AbortError") return;
+        const isAbort = (err as Error)?.name === "AbortError";
+        if (isAbort && controller.signal.reason !== "timeout") return;
+        setLoadError(
+          controller.signal.reason === "timeout"
+            ? "La consulta tardó más de 25 segundos (posible arranque en frío de Render/Neon). Probá reintentar."
+            : (err as Error)?.message || "Error de conexión con el servidor."
+        );
       } finally {
+        clearTimeout(timeoutId);
         if (dashAbortRef.current === controller) {
           setLoading(false);
         }
@@ -341,7 +356,18 @@ export default function HomePage() {
             />
           )}
 
-          {loading && !dashboardData ? (
+          {loadError && !dashboardData ? (
+            <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-8 text-center space-y-3">
+              <p className="text-sm font-medium text-destructive">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => fetchAllData({ forceRefresh: true })}
+                className="inline-flex items-center rounded-md bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+              >
+                Reintentar carga
+              </button>
+            </div>
+          ) : loading && !dashboardData ? (
             <div className="rounded-xl border bg-card p-12 text-center text-sm text-muted-foreground animate-pulse">
               Cargando datos del sistema...
             </div>

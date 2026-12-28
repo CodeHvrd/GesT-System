@@ -1,13 +1,12 @@
 import { NextResponse } from "next/server";
 import { createEntry, entriesPayload } from "@/lib/analytics/local-analytics";
-import { hydrateLocalFromPostgres, persistUnifiedExpenseToPg } from "@/lib/db/pg-sync";
+import { persistUnifiedExpenseToPg } from "@/lib/db/pg-sync";
 import { createInvoice } from "@/lib/invoices/service";
 import { norm, parseNumber } from "@/lib/format";
 import { todayAr, addDays } from "@/lib/dates";
 
 export async function GET() {
   try {
-    await hydrateLocalFromPostgres();
     const data = entriesPayload();
     return NextResponse.json({ ok: true, ...data });
   } catch (err) {

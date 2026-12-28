@@ -15,6 +15,7 @@ interface CacheEntry<T> {
 }
 
 const store = new Map<string, CacheEntry<unknown>>();
+const inFlight = new Map<string, Promise<unknown>>();
 let localVersion = "v0";
 let lastVersionCheckAt = 0;
 let cachedRemoteVersion = "v0";
@@ -22,6 +23,7 @@ const VERSION_CHECK_TTL_MS = 5_000;
 
 export function invalidateServerCaches(): void {
   store.clear();
+  inFlight.clear();
   localVersion = `v-${Date.now()}`;
   cachedRemoteVersion = localVersion;
   lastVersionCheckAt = Date.now();
@@ -100,17 +102,31 @@ export async function getOrSetCached<T>(
     return hit.value as T;
   }
 
-  const value = await loader();
-  store.set(key, {
-    value,
-    expiresAt: Date.now() + ttlMs,
-    version: ver,
-  });
-
-  // Evitar crecimiento indefinido en memoria
-  if (store.size > 80) {
-    const firstKey = store.keys().next().value;
-    if (firstKey) store.delete(firstKey);
+  const flightKey = `${ver}:${key}`;
+  const pending = inFlight.get(flightKey);
+  if (pending) {
+    return pending as Promise<T>;
   }
-  return value;
+
+  const promise = loader()
+    .then((value) => {
+      store.set(key, {
+        value,
+        expiresAt: Date.now() + ttlMs,
+        version: ver,
+      });
+
+      // Evitar crecimiento indefinido en memoria
+      if (store.size > 100) {
+        const firstKey = store.keys().next().value;
+        if (firstKey) store.delete(firstKey);
+      }
+      return value;
+    })
+    .finally(() => {
+      inFlight.delete(flightKey);
+    });
+
+  inFlight.set(flightKey, promise);
+  return promise;
 }

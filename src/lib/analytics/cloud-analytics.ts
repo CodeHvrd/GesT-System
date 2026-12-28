@@ -1647,7 +1647,7 @@ export async function dashboard(params: {
 
   return getOrSetCached(
     `dashboard:${dFrom}:${dTo}:${channel}`,
-    60_000,
+    300_000,
     async () => {
       const [pFrom, pTo] = previousRange(dFrom, dTo);
       const [cur, prev, catData, dailyData, expDetail, expCross, extList, metaData] =
@@ -1657,9 +1657,9 @@ export async function dashboard(params: {
           categories(dFrom, dTo, channel),
           daily(dFrom, dTo, channel),
           expensesDetail(dFrom, dTo),
-          expensesCross(6),
+          getOrSetCached("expensesCross:6", 300_000, () => expensesCross(6)),
           externalList(dFrom, dTo),
-          meta(),
+          getOrSetCached("meta:global", 300_000, () => meta()),
         ]);
 
       const sumData = buildSummaryPayload(

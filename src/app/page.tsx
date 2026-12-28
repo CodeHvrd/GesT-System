@@ -117,7 +117,7 @@ export default function HomePage() {
 
       setLoading(true);
       setLoadError(null);
-      const timeoutId = setTimeout(() => controller.abort("timeout"), 25000);
+      const timeoutId = setTimeout(() => controller.abort("timeout"), 35000);
       try {
         const qs = new URLSearchParams();
         if (p) qs.set("preset", p);

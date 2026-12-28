@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Download,
   FileDown,
@@ -41,19 +41,8 @@ export function MensualSection() {
   const [showFudoDetail, setShowFudoDetail] = useState(false);
   const [showVirtualDetail, setShowVirtualDetail] = useState(false);
   const [showMonthlyExpenses, setShowMonthlyExpenses] = useState(false);
-  const monthCacheRef = useRef<Map<string, Record<string, any>>>(new Map());
 
   async function loadMonth(mk?: string, forceRefresh = false) {
-    if (forceRefresh) {
-      monthCacheRef.current.clear();
-    } else if (mk && monthCacheRef.current.has(mk)) {
-      const hit = monthCacheRef.current.get(mk)!;
-      setReport(hit);
-      setMonthKey(hit.mes_key);
-      setLoading(false);
-      return;
-    }
-
     setLoading(true);
     try {
       const qs = new URLSearchParams();
@@ -63,7 +52,6 @@ export function MensualSection() {
       const res = await fetch(`/api/month${q}`, { cache: "no-store" });
       const json = await res.json();
       if (json.ok) {
-        if (json.mes_key) monthCacheRef.current.set(json.mes_key, json);
         setReport(json);
         setMonthKey(json.mes_key);
       }
@@ -105,9 +93,8 @@ export function MensualSection() {
             ? ` [raw:${st.total_fetched ?? 0} fecha:${st.by_date ?? 0} reg:${st.by_created_at ?? 0} rgo:${st.skipped_range ?? 0} cero:${st.skipped_zero ?? 0}]`
             : "";
         const expWarn = warnText ? ` (aviso: ${warnText})` : "";
-        const pgWarn = json.fudo?.pg_error ? ` (Neon: ${json.fudo.pg_error})` : "";
         setSyncMsg(
-          `Fudo sincronizado para ${report.label}: ${json.fudo?.sales_closed ?? 0} ventas y ${expCount} gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.${debugSuffix}${expWarn}${pgWarn}`
+          `Fudo sincronizado para ${report.label}: ${json.fudo?.sales_closed ?? 0} ventas y ${expCount} gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.${debugSuffix}${expWarn}`
         );
       } else {
         setSyncMsg(
@@ -140,11 +127,7 @@ export function MensualSection() {
   const narrativa: string[] = report?.narrativa || [];
 
   return (
-    <div
-      className={`space-y-5 transition-opacity duration-150 ${
-        loading ? "opacity-70" : "opacity-100"
-      }`}
-    >
+    <div className="space-y-5">
       {/* 1. Cabecera Ejecutiva + Exportar PDF / CSV + Sincronizar Fudo del Mes */}
       <Card>
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

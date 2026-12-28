@@ -31,12 +31,9 @@ export default function HomePage() {
   const [pendingCount, setPendingCount] = useState(0);
   const [versionInfo, setVersionInfo] = useState<any>(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const dashAbortRef = useRef<AbortController | null>(null);
-  const dashCacheRef = useRef<Map<string, Record<string, any>>>(new Map());
-  const prefetchedRef = useRef<Set<string>>(new Set());
 
   const fetchAuxData = useCallback(async (includeVersion = false) => {
     try {
@@ -61,24 +58,6 @@ export default function HomePage() {
     }
   }, []);
 
-  const prefetchPreset = useCallback(async (targetPreset: string, targetCanal = "todos") => {
-    const cacheKey = `${targetPreset}|||${targetCanal}`;
-    if (dashCacheRef.current.has(cacheKey) || prefetchedRef.current.has(cacheKey)) {
-      return;
-    }
-    prefetchedRef.current.add(cacheKey);
-    try {
-      const qs = new URLSearchParams({ preset: targetPreset, canal: targetCanal });
-      const res = await fetch(`/api/dashboard?${qs.toString()}`, { cache: "no-store" });
-      const json = await res.json();
-      if (json.ok) {
-        dashCacheRef.current.set(cacheKey, json);
-      }
-    } catch {
-      prefetchedRef.current.delete(cacheKey);
-    }
-  }, []);
-
   const fetchAllData = useCallback(
     async (opts?: {
       customPreset?: string;
@@ -86,29 +65,7 @@ export default function HomePage() {
       customHasta?: string;
       customCanal?: string;
       refreshAux?: boolean;
-      forceRefresh?: boolean;
     }) => {
-      if (opts?.forceRefresh) {
-        dashCacheRef.current.clear();
-        prefetchedRef.current.clear();
-      }
-
-      const p = opts?.customPreset !== undefined ? opts.customPreset : preset;
-      const d1 = opts?.customDesde !== undefined ? opts.customDesde : desde;
-      const d2 = opts?.customHasta !== undefined ? opts.customHasta : hasta;
-      const ch = opts?.customCanal !== undefined ? opts.customCanal : canal;
-
-      const cacheKey = p ? `${p}|||${ch}` : `|${d1}|${d2}|${ch}`;
-      const cached = !opts?.forceRefresh ? dashCacheRef.current.get(cacheKey) : undefined;
-
-      if (cached) {
-        setDashboardData(cached);
-        if (cached.periodo?.desde) setDesde(cached.periodo.desde);
-        if (cached.periodo?.hasta) setHasta(cached.periodo.hasta);
-        setLoading(false);
-        return;
-      }
-
       if (dashAbortRef.current) {
         dashAbortRef.current.abort();
       }
@@ -116,9 +73,12 @@ export default function HomePage() {
       dashAbortRef.current = controller;
 
       setLoading(true);
-      setLoadError(null);
-      const timeoutId = setTimeout(() => controller.abort("timeout"), 35000);
       try {
+        const p = opts?.customPreset !== undefined ? opts.customPreset : preset;
+        const d1 = opts?.customDesde !== undefined ? opts.customDesde : desde;
+        const d2 = opts?.customHasta !== undefined ? opts.customHasta : hasta;
+        const ch = opts?.customCanal !== undefined ? opts.customCanal : canal;
+
         const qs = new URLSearchParams();
         if (p) qs.set("preset", p);
         if (!p && d1) qs.set("desde", d1);
@@ -129,46 +89,26 @@ export default function HomePage() {
           cache: "no-store",
           signal: controller.signal,
         });
-        if (!dashRes.ok) {
-          throw new Error(`El servidor respondió HTTP ${dashRes.status}`);
-        }
         const dashJson = await dashRes.json();
 
         if (dashJson.ok) {
-          dashCacheRef.current.set(cacheKey, dashJson);
           setDashboardData(dashJson);
           if (dashJson.periodo?.desde) setDesde(dashJson.periodo.desde);
           if (dashJson.periodo?.hasta) setHasta(dashJson.periodo.hasta);
-
-          // Precargar en segundo plano el mes complementario para transiciones instantáneas
-          if (p === "este-mes") {
-            setTimeout(() => void prefetchPreset("mes-anterior", ch), 400);
-          } else if (p === "mes-anterior") {
-            setTimeout(() => void prefetchPreset("este-mes", ch), 400);
-          }
-        } else {
-          setLoadError(dashJson.error || "No se pudieron cargar los datos del tablero.");
         }
 
         if (opts?.refreshAux) {
           void fetchAuxData(false);
         }
       } catch (err) {
-        const isAbort = (err as Error)?.name === "AbortError";
-        if (isAbort && controller.signal.reason !== "timeout") return;
-        setLoadError(
-          controller.signal.reason === "timeout"
-            ? "La consulta tardó más de 25 segundos (posible arranque en frío de Render/Neon). Probá reintentar."
-            : (err as Error)?.message || "Error de conexión con el servidor."
-        );
+        if ((err as Error)?.name === "AbortError") return;
       } finally {
-        clearTimeout(timeoutId);
         if (dashAbortRef.current === controller) {
           setLoading(false);
         }
       }
     },
-    [preset, desde, hasta, canal, fetchAuxData, prefetchPreset]
+    [preset, desde, hasta, canal, fetchAuxData]
   );
 
   useEffect(() => {
@@ -228,7 +168,7 @@ export default function HomePage() {
         setBannerMsg(
           "Sincronización completada con éxito (Google Sheets + Fudo)."
         );
-        await fetchAllData({ refreshAux: true, forceRefresh: true });
+        await fetchAllData({ refreshAux: true });
       } else {
         setBannerMsg(`Error al sincronizar: ${json.error}`);
       }
@@ -266,26 +206,13 @@ export default function HomePage() {
           json.fudo.pg_backfilled_items > 0
             ? ` · ${json.fudo.pg_backfilled_items} ítems históricos actualizados`
             : "";
-        const expCount =
-          Number(json.fudo.fudo_insumos || 0) +
-          Number(json.fudo.caja_principal || 0) +
-          Number(json.fudo.caja_grande || 0);
-        const expSt = json.fudo.expenses_stats;
-        const expDebug =
-          expCount === 0 && expSt
-            ? ` [raw:${expSt.total_fetched ?? 0} fecha:${expSt.by_date ?? 0} reg:${expSt.by_created_at ?? 0} rgo:${expSt.skipped_range ?? 0} cero:${expSt.skipped_zero ?? 0}]`
-            : "";
-        const expWarnTxt =
-          json.fudo.expenses_warning || json.fudo.warning
-            ? ` · Aviso Gastos: ${json.fudo.expenses_warning || json.fudo.warning}`
-            : "";
         const pgErrTxt = json.fudo.pg_error
           ? ` · Aviso Neon: ${json.fudo.pg_error}`
           : "";
         setBannerMsg(
-          `Fudo sincronizado: ${count} ventas y ${expCount} gastos (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${expDebug}${expWarnTxt}${pgErrTxt}.`
+          `Fudo sincronizado: ${count} ventas (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${pgErrTxt}.`
         );
-        await fetchAllData({ refreshAux: true, forceRefresh: true });
+        await fetchAllData({ refreshAux: true });
       } else {
         setBannerMsg(
           json.fudo?.message || json.error || "No se pudo sincronizar Fudo."
@@ -356,32 +283,12 @@ export default function HomePage() {
             />
           )}
 
-          {loadError && !dashboardData ? (
-            <div className="rounded-xl border border-destructive/40 bg-destructive/10 p-8 text-center space-y-3">
-              <p className="text-sm font-medium text-destructive">{loadError}</p>
-              <button
-                type="button"
-                onClick={() => fetchAllData({ forceRefresh: true })}
-                className="inline-flex items-center rounded-md bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
-              >
-                Reintentar carga
-              </button>
-            </div>
-          ) : loading && !dashboardData ? (
-            <div className="rounded-xl border bg-card p-12 text-center text-sm text-muted-foreground animate-pulse">
+          {loading && !dashboardData ? (
+            <div className="rounded-xl border bg-card p-12 text-center text-sm text-muted-foreground">
               Cargando datos del sistema...
             </div>
           ) : (
-            <div
-              className={`space-y-6 transition-opacity duration-150 ${
-                loading && showPeriodBar ? "opacity-65 pointer-events-none" : "opacity-100"
-              }`}
-            >
-              {loading && showPeriodBar && (
-                <div className="h-1 w-full overflow-hidden rounded-full bg-primary/15">
-                  <div className="h-full w-1/3 animate-pulse rounded-full bg-primary" />
-                </div>
-              )}
+            <>
               {activeTab === "dashboard" && (
                 <DashboardSection
                   data={dashboardData || {}}
@@ -397,7 +304,7 @@ export default function HomePage() {
               {activeTab === "gastos" && (
                 <GastosSection
                   data={dashboardData || {}}
-                  onRefresh={() => fetchAllData({ forceRefresh: true })}
+                  onRefresh={() => fetchAllData()}
                 />
               )}
               {activeTab === "notificaciones" && (
@@ -409,14 +316,14 @@ export default function HomePage() {
               {activeTab === "semanal" && <SemanalSection />}
               {activeTab === "mensual" && <MensualSection />}
               {activeTab === "carga" && (
-                <CargaGastosSection onEntriesChanged={() => fetchAllData({ forceRefresh: true })} />
+                <CargaGastosSection onEntriesChanged={() => fetchAllData()} />
               )}
               {activeTab === "facturas" && <FacturasSection />}
               {activeTab === "datos" && <DatosSection />}
               {activeTab === "config" && (
-                <EnlacesConfigSection onConfigUpdated={() => fetchAllData({ forceRefresh: true })} />
+                <EnlacesConfigSection onConfigUpdated={() => fetchAllData()} />
               )}
-            </div>
+            </>
           )}
         </main>
       </div>

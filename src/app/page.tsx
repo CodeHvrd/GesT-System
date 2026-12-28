@@ -251,11 +251,24 @@ export default function HomePage() {
           json.fudo.pg_backfilled_items > 0
             ? ` · ${json.fudo.pg_backfilled_items} ítems históricos actualizados`
             : "";
+        const expCount =
+          Number(json.fudo.fudo_insumos || 0) +
+          Number(json.fudo.caja_principal || 0) +
+          Number(json.fudo.caja_grande || 0);
+        const expSt = json.fudo.expenses_stats;
+        const expDebug =
+          expCount === 0 && expSt
+            ? ` [raw:${expSt.total_fetched ?? 0} fecha:${expSt.by_date ?? 0} reg:${expSt.by_created_at ?? 0} rgo:${expSt.skipped_range ?? 0} cero:${expSt.skipped_zero ?? 0}]`
+            : "";
+        const expWarnTxt =
+          json.fudo.expenses_warning || json.fudo.warning
+            ? ` · Aviso Gastos: ${json.fudo.expenses_warning || json.fudo.warning}`
+            : "";
         const pgErrTxt = json.fudo.pg_error
           ? ` · Aviso Neon: ${json.fudo.pg_error}`
           : "";
         setBannerMsg(
-          `Fudo sincronizado: ${count} ventas (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${pgErrTxt}.`
+          `Fudo sincronizado: ${count} ventas y ${expCount} gastos (${json.fudo.desde} al ${json.fudo.hasta})${catTxt}${bfTxt}${expDebug}${expWarnTxt}${pgErrTxt}.`
         );
         await fetchAllData({ refreshAux: true, forceRefresh: true });
       } else {

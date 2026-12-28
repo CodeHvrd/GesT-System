@@ -1847,7 +1847,13 @@ export async function syncFudoToPostgres(params: {
           }
         }
 
-        const expPayload = allFudoExp.map((e) => ({
+        const uniqueExpMap = new Map<string, FudoSyncedExpense>();
+        for (const e of allFudoExp) {
+          uniqueExpMap.set(e.external_id, e);
+        }
+        const uniqueFudoExp = Array.from(uniqueExpMap.values());
+
+        const expPayload = uniqueFudoExp.map((e) => ({
           external_id: e.external_id,
           expense_date: e.fecha,
           amount: e.monto,
@@ -1884,8 +1890,8 @@ export async function syncFudoToPostgres(params: {
           [venueId, JSON.stringify(expPayload)]
         );
 
-        // Guardar facturas de proveedores también en supplier_invoices de Postgres
-        const invPayload = allFudoExp.map((e) => {
+        // Guardar facturas de proveedores también en supplier_invoices de Postgres (protegido con SAVEPOINT)
+        const invPayload = uniqueFudoExp.map((e) => {
           const estadoPago =
             e.status === "paid" || e.status === "pagado" || e.medio_pago === "Efectivo"
               ? "pagado"
@@ -1908,61 +1914,67 @@ export async function syncFudoToPostgres(params: {
           };
         });
 
-        await pg.query(
-          `CREATE TABLE IF NOT EXISTS supplier_invoices (
-             id                BIGSERIAL PRIMARY KEY,
-             external_id       TEXT UNIQUE,
-             fecha_emision     DATE NOT NULL,
-             fecha_vencimiento DATE,
-             proveedor         TEXT NOT NULL,
-             proveedor_key     TEXT NOT NULL,
-             categoria         TEXT,
-             numero_factura    TEXT,
-             descripcion       TEXT,
-             monto             NUMERIC(14, 2) NOT NULL DEFAULT 0,
-             estado_pago       TEXT NOT NULL DEFAULT 'pendiente',
-             medio_pago        TEXT DEFAULT 'Cta. Corriente',
-             fecha_pago        DATE,
-             origen            TEXT DEFAULT 'fudo',
-             payload           JSONB,
-             creado_en         TIMESTAMPTZ NOT NULL DEFAULT now(),
-             actualizado_en    TIMESTAMPTZ NOT NULL DEFAULT now()
-           );
-           CREATE INDEX IF NOT EXISTS ix_pg_sinv_prov ON supplier_invoices(proveedor_key);
-           CREATE INDEX IF NOT EXISTS ix_pg_sinv_estado ON supplier_invoices(estado_pago);
-           CREATE INDEX IF NOT EXISTS ix_pg_sinv_venc ON supplier_invoices(fecha_vencimiento);`
-        );
+        try {
+          await pg.query("SAVEPOINT sp_supplier_invoices");
+          await pg.query(
+            `CREATE TABLE IF NOT EXISTS supplier_invoices (
+               id                BIGSERIAL PRIMARY KEY,
+               external_id       TEXT UNIQUE,
+               fecha_emision     DATE NOT NULL,
+               fecha_vencimiento DATE,
+               proveedor         TEXT NOT NULL,
+               proveedor_key     TEXT NOT NULL,
+               categoria         TEXT,
+               numero_factura    TEXT,
+               descripcion       TEXT,
+               monto             NUMERIC(14, 2) NOT NULL DEFAULT 0,
+               estado_pago       TEXT NOT NULL DEFAULT 'pendiente',
+               medio_pago        TEXT DEFAULT 'Cta. Corriente',
+               fecha_pago        DATE,
+               origen            TEXT DEFAULT 'fudo',
+               payload           JSONB,
+               creado_en         TIMESTAMPTZ NOT NULL DEFAULT now(),
+               actualizado_en    TIMESTAMPTZ NOT NULL DEFAULT now()
+             );
+             CREATE INDEX IF NOT EXISTS ix_pg_sinv_prov ON supplier_invoices(proveedor_key);
+             CREATE INDEX IF NOT EXISTS ix_pg_sinv_estado ON supplier_invoices(estado_pago);
+             CREATE INDEX IF NOT EXISTS ix_pg_sinv_venc ON supplier_invoices(fecha_vencimiento);`
+          );
 
-        await pg.query(
-          `INSERT INTO supplier_invoices (
-             external_id, fecha_emision, fecha_vencimiento, proveedor, proveedor_key,
-             categoria, numero_factura, descripcion, monto, estado_pago, medio_pago,
-             origen, payload, actualizado_en
-           )
-           SELECT x.external_id, x.fecha_emision::date, x.fecha_vencimiento::date,
-                  x.proveedor, x.proveedor_key, x.categoria, x.numero_factura,
-                  x.descripcion, x.monto, x.estado_pago, x.medio_pago,
-                  'fudo', x.payload, now()
-             FROM jsonb_to_recordset($1::jsonb) AS x(
-               external_id text, fecha_emision text, fecha_vencimiento text,
-               proveedor text, proveedor_key text, categoria text,
-               numero_factura text, descripcion text, monto numeric,
-               estado_pago text, medio_pago text, payload jsonb
+          await pg.query(
+            `INSERT INTO supplier_invoices (
+               external_id, fecha_emision, fecha_vencimiento, proveedor, proveedor_key,
+               categoria, numero_factura, descripcion, monto, estado_pago, medio_pago,
+               origen, payload, actualizado_en
              )
-           ON CONFLICT (external_id) DO UPDATE
-             SET fecha_emision = EXCLUDED.fecha_emision,
-                 fecha_vencimiento = COALESCE(EXCLUDED.fecha_vencimiento, supplier_invoices.fecha_vencimiento),
-                 proveedor = EXCLUDED.proveedor,
-                 proveedor_key = EXCLUDED.proveedor_key,
-                 categoria = EXCLUDED.categoria,
-                 numero_factura = COALESCE(NULLIF(EXCLUDED.numero_factura, ''), supplier_invoices.numero_factura),
-                 descripcion = EXCLUDED.descripcion,
-                 monto = EXCLUDED.monto,
-                 estado_pago = CASE WHEN supplier_invoices.estado_pago = 'pagado' THEN 'pagado' ELSE EXCLUDED.estado_pago END,
-                 medio_pago = EXCLUDED.medio_pago,
-                 actualizado_en = now()`,
-          [JSON.stringify(invPayload)]
-        );
+             SELECT x.external_id, x.fecha_emision::date, NULLIF(x.fecha_vencimiento, '')::date,
+                    x.proveedor, x.proveedor_key, x.categoria, x.numero_factura,
+                    x.descripcion, x.monto, x.estado_pago, x.medio_pago,
+                    'fudo', x.payload, now()
+               FROM jsonb_to_recordset($1::jsonb) AS x(
+                 external_id text, fecha_emision text, fecha_vencimiento text,
+                 proveedor text, proveedor_key text, categoria text,
+                 numero_factura text, descripcion text, monto numeric,
+                 estado_pago text, medio_pago text, payload jsonb
+               )
+             ON CONFLICT (external_id) DO UPDATE
+               SET fecha_emision = EXCLUDED.fecha_emision,
+                   fecha_vencimiento = COALESCE(EXCLUDED.fecha_vencimiento, supplier_invoices.fecha_vencimiento),
+                   proveedor = EXCLUDED.proveedor,
+                   proveedor_key = EXCLUDED.proveedor_key,
+                   categoria = EXCLUDED.categoria,
+                   numero_factura = COALESCE(NULLIF(EXCLUDED.numero_factura, ''), supplier_invoices.numero_factura),
+                   descripcion = EXCLUDED.descripcion,
+                   monto = EXCLUDED.monto,
+                   estado_pago = CASE WHEN supplier_invoices.estado_pago = 'pagado' THEN 'pagado' ELSE EXCLUDED.estado_pago END,
+                   medio_pago = EXCLUDED.medio_pago,
+                   actualizado_en = now()`,
+            [JSON.stringify(invPayload)]
+          );
+          await pg.query("RELEASE SAVEPOINT sp_supplier_invoices");
+        } catch {
+          await pg.query("ROLLBACK TO SAVEPOINT sp_supplier_invoices").catch(() => {});
+        }
         expensesWritten = allFudoExp.length;
       }
 

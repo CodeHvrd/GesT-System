@@ -105,8 +105,9 @@ export function MensualSection() {
             ? ` [raw:${st.total_fetched ?? 0} fecha:${st.by_date ?? 0} reg:${st.by_created_at ?? 0} rgo:${st.skipped_range ?? 0} cero:${st.skipped_zero ?? 0}]`
             : "";
         const expWarn = warnText ? ` (aviso: ${warnText})` : "";
+        const pgWarn = json.fudo?.pg_error ? ` (Neon: ${json.fudo.pg_error})` : "";
         setSyncMsg(
-          `Fudo sincronizado para ${report.label}: ${json.fudo?.sales_closed ?? 0} ventas y ${expCount} gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.${debugSuffix}${expWarn}`
+          `Fudo sincronizado para ${report.label}: ${json.fudo?.sales_closed ?? 0} ventas y ${expCount} gastos del ${report.inicio} al ${report.fin} actualizados en Neon DB.${debugSuffix}${expWarn}${pgWarn}`
         );
       } else {
         setSyncMsg(
